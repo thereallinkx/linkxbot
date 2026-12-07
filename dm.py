@@ -41,6 +41,8 @@ class DM(commands.Cog):
     async def dm_prefix_error(self, ctx: commands.Context, error):
         if isinstance(error, commands.MissingRequiredArgument):
             await ctx.send("Usage: `!dm <@user|ID> <message>`")
+        elif isinstance(error, commands.CheckFailure):
+            return
         else:
             raise error
 
