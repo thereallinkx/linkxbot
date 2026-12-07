@@ -61,28 +61,13 @@ class ModularBot(commands.Bot):
 
     async def _global_interaction_check(self, interaction: discord.Interaction) -> bool:
         user_id = _get_interaction_user_id(interaction)
-
-        # User-installed variant is strictly restricted to OWNER_ID
-        if interaction.is_user_integration() and user_id != OWNER_ID:
+        if user_id != OWNER_ID:
             if not interaction.response.is_done():
                 await interaction.response.send_message(
-                    "Only the bot owner can use user-installed commands.",
+                    "This bot is restricted to its owner.",
                     ephemeral=True,
                 )
             return False
-
-        # Module lock check (applies to guild-installed / locked modules)
-        if interaction.command is not None:
-            cog = getattr(interaction.command, "binding", None)
-            mod_name = self._get_cog_module_name(cog)
-            if mod_name and mod_name in self.locked_modules and user_id != OWNER_ID:
-                if not interaction.response.is_done():
-                    await interaction.response.send_message(
-                        f"Module `{mod_name}` is currently locked to the bot owner.",
-                        ephemeral=True,
-                    )
-                return False
-
         return True
 
 
@@ -90,19 +75,8 @@ bot = ModularBot()
 
 
 @bot.check
-async def global_prefix_lock_check(ctx: commands.Context) -> bool:
-    if ctx.command is None:
-        return True
-    mod_name = bot._get_cog_module_name(ctx.cog)
-    if mod_name and mod_name in bot.locked_modules:
-        return ctx.author.id == OWNER_ID
-    return True
-
-
-def is_owner():
-    async def predicate(ctx: commands.Context) -> bool:
-        return ctx.author.id == OWNER_ID
-    return commands.check(predicate)
+async def global_owner_prefix_check(ctx: commands.Context) -> bool:
+    return ctx.author.id == OWNER_ID
 
 
 def list_available_modules() -> list[str]:
@@ -193,7 +167,6 @@ async def on_ready():
 
 
 @bot.command(name="mod")
-@is_owner()
 async def mod_command(ctx: commands.Context, name: str | None = None, action: str | None = None):
     """View modules embed, enable/disable, or lock/unlock a module."""
     if name is None and action is None:
