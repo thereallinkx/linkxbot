@@ -17,13 +17,45 @@ intents.members = True
 class ModularBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=intents)
+        self.locked_modules: set[str] = set()
+        self.tree.interaction_check = self._global_interaction_check
 
     async def setup_hook(self):
         await load_all_modules(self, sync=False)
         await self.tree.sync()
 
+    def _get_cog_module_name(self, cog: commands.Cog | None) -> str | None:
+        if cog is None:
+            return None
+        root_name = cog.__module__.split(".")[0]
+        return root_name if root_name in list_available_modules() else None
+
+    async def _global_interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.command is None:
+            return True
+        cog = getattr(interaction.command, "binding", None)
+        mod_name = self._get_cog_module_name(cog)
+        if mod_name and mod_name in self.locked_modules:
+            if interaction.user.id != OWNER_ID:
+                await interaction.response.send_message(
+                    f"Module `{mod_name}` is currently locked to the bot owner.",
+                    ephemeral=True,
+                )
+                return False
+        return True
+
 
 bot = ModularBot()
+
+
+@bot.check
+async def global_prefix_lock_check(ctx: commands.Context) -> bool:
+    if ctx.command is None:
+        return True
+    mod_name = bot._get_cog_module_name(ctx.cog)
+    if mod_name and mod_name in bot.locked_modules:
+        return ctx.author.id == OWNER_ID
+    return True
 
 
 def is_owner():
@@ -57,6 +89,62 @@ async def load_all_modules(target_bot: commands.Bot, sync: bool = False) -> None
         await target_bot.tree.sync()
 
 
+def get_module_commands(mod_name: str) -> list[str]:
+    found: list[str] = []
+    for cog in bot.cogs.values():
+        if bot._get_cog_module_name(cog) == mod_name:
+            for cmd in cog.get_commands():
+                found.append(f"!{cmd.qualified_name}")
+            for app_cmd in cog.get_app_commands():
+                found.append(f"/{app_cmd.qualified_name}")
+    return found
+
+
+def get_module_status(mod_name: str) -> str:
+    if mod_name not in bot.extensions:
+        return "disabled"
+    if mod_name in bot.locked_modules:
+        return "locked"
+    return "enabled"
+
+
+def build_modules_embed() -> discord.Embed:
+    embed = discord.Embed(
+        title="Modules Overview",
+        color=discord.Color.blurple(),
+    )
+    available = list_available_modules()
+
+    if not available:
+        embed.description = "No modules found in root directory."
+        return embed
+
+    for mod_name in available:
+        status = get_module_status(mod_name)
+        cmds = get_module_commands(mod_name)
+        cmd_text = ", ".join(f"`{c}`" for c in cmds) if cmds else "*No commands registered*"
+        embed.add_field(
+            name=f"{mod_name} — `{status}`",
+            value=f"Commands: {cmd_text}",
+            inline=False,
+        )
+
+    return embed
+
+
+def parse_action(action: str) -> tuple[str, bool] | None:
+    val = action.strip().lower()
+    if val in {"true", "enable", "enabled", "on"}:
+        return ("enable", True)
+    if val in {"false", "disable", "disabled", "off"}:
+        return ("enable", False)
+    if val == "lock":
+        return ("lock", True)
+    if val == "unlock":
+        return ("lock", False)
+    return None
+
+
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
@@ -64,8 +152,16 @@ async def on_ready():
 
 @bot.command(name="mod")
 @is_owner()
-async def toggle_module(ctx: commands.Context, name: str, enabled: bool):
-    """Enable or disable a module: !mod <name> <true|false>"""
+async def mod_command(ctx: commands.Context, name: str | None = None, action: str | None = None):
+    """View modules embed, enable/disable, or lock/unlock a module."""
+    if name is None and action is None:
+        await ctx.send(embed=build_modules_embed())
+        return
+
+    if name is None or action is None:
+        await ctx.send("Usage: `!mod` or `!mod <name> <true|false|lock|unlock>`")
+        return
+
     mod_name = name.lower().removesuffix(".py")
     available = list_available_modules()
 
@@ -73,53 +169,58 @@ async def toggle_module(ctx: commands.Context, name: str, enabled: bool):
         await ctx.send(f"Module `{mod_name}` not found in root directory.")
         return
 
-    is_loaded = mod_name in bot.extensions
-
-    if enabled:
-        if is_loaded:
-            await ctx.send(f"Module `{mod_name}` is already **enabled**.")
-            return
-        try:
-            await bot.load_extension(mod_name)
-            await bot.tree.sync()
-            await ctx.send(f"Module `{mod_name}` is now **enabled** (synced `/` commands).")
-        except Exception as e:
-            await ctx.send(f"Failed to enable `{mod_name}`: `{e}`")
-    else:
-        if not is_loaded:
-            await ctx.send(f"Module `{mod_name}` is already **disabled**.")
-            return
-        try:
-            await bot.unload_extension(mod_name)
-            await bot.tree.sync()
-            await ctx.send(f"Module `{mod_name}` is now **disabled** (synced `/` commands).")
-        except Exception as e:
-            await ctx.send(f"Failed to disable `{mod_name}`: `{e}`")
-
-
-@bot.command(name="mods")
-@is_owner()
-async def list_modules(ctx: commands.Context):
-    """Show all detected root modules and whether they are active."""
-    available = list_available_modules()
-    if not available:
-        await ctx.send("No modules found.")
+    parsed = parse_action(action)
+    if parsed is None:
+        await ctx.send("Invalid action. Use `true`, `false`, `lock`, or `unlock`.")
         return
 
-    lines = []
-    for mod_name in available:
-        status = "ON" if mod_name in bot.extensions else "OFF"
-        lines.append(f"`{mod_name}` — **{status}**")
-    await ctx.send("\n".join(lines))
+    mode, state = parsed
+    is_loaded = mod_name in bot.extensions
+
+    if mode == "enable":
+        if state:
+            if is_loaded:
+                await ctx.send(f"Module `{mod_name}` is already **enabled**.")
+                return
+            try:
+                await bot.load_extension(mod_name)
+                await bot.tree.sync()
+                await ctx.send(f"Module `{mod_name}` is now **enabled** (synced `/` commands).")
+            except Exception as e:
+                await ctx.send(f"Failed to enable `{mod_name}`: `{e}`")
+        else:
+            if not is_loaded:
+                await ctx.send(f"Module `{mod_name}` is already **disabled**.")
+                return
+            try:
+                await bot.unload_extension(mod_name)
+                bot.locked_modules.discard(mod_name)
+                await bot.tree.sync()
+                await ctx.send(f"Module `{mod_name}` is now **disabled** (synced `/` commands).")
+            except Exception as e:
+                await ctx.send(f"Failed to disable `{mod_name}`: `{e}`")
+
+    elif mode == "lock":
+        if state:
+            if mod_name in bot.locked_modules:
+                await ctx.send(f"Module `{mod_name}` is already **locked** to `{OWNER_ID}`.")
+                return
+            bot.locked_modules.add(mod_name)
+            await ctx.send(f"Module `{mod_name}` is now **locked** to `{OWNER_ID}`.")
+        else:
+            if mod_name not in bot.locked_modules:
+                await ctx.send(f"Module `{mod_name}` is already **unlocked**.")
+                return
+            bot.locked_modules.discard(mod_name)
+            await ctx.send(f"Module `{mod_name}` is now **unlocked**.")
 
 
-@toggle_module.error
-@list_modules.error
+@mod_command.error
 async def mod_command_error(ctx: commands.Context, error):
     if isinstance(error, commands.CheckFailure):
         return
     if isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
-        await ctx.send("Usage: `!mod <name> <true|false>`")
+        await ctx.send("Usage: `!mod` or `!mod <name> <true|false|lock|unlock>`")
     else:
         raise error
 
