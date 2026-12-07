@@ -1,5 +1,5 @@
-import os
 import asyncio
+import os
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -7,11 +7,35 @@ from discord.ext import commands
 OWNER_ID = 1192929013669298319
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RESERVED_FILES = {"main", "requirements"}
-TOKEN = os.getenv("DISCORD_TOKEN")  # or put your token string here directly
+TOKEN = os.getenv("DISCORD_TOKEN")
+
+USER_INSTALLS = app_commands.AppInstallationType(guild=True, user=True)
+ALL_CONTEXTS = app_commands.AppCommandContext(
+    guild=True,
+    dm_channel=True,
+    private_channel=True,
+)
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
+
+
+def _get_interaction_user_id(interaction: discord.Interaction) -> int | None:
+    if interaction.user is not None:
+        return interaction.user.id
+    if interaction.data and "user" in interaction.data:
+        return interaction.data["user"].get("id")
+    return None
+
+
+def _apply_default_contexts(command: app_commands.Command | app_commands.Group) -> None:
+    """Force every slash command from any module to support user-install and DMs."""
+    command.allowed_installs = USER_INSTALLS
+    command.allowed_contexts = ALL_CONTEXTS
+    if isinstance(command, app_commands.Group):
+        for child in command.commands:
+            _apply_default_contexts(child)
 
 
 class ModularBot(commands.Bot):
@@ -22,7 +46,12 @@ class ModularBot(commands.Bot):
 
     async def setup_hook(self):
         await load_all_modules(self, sync=False)
+        self._configure_all_app_commands()
         await self.tree.sync()
+
+    def _configure_all_app_commands(self) -> None:
+        for cmd in self.tree.get_commands():
+            _apply_default_contexts(cmd)
 
     def _get_cog_module_name(self, cog: commands.Cog | None) -> str | None:
         if cog is None:
@@ -31,17 +60,29 @@ class ModularBot(commands.Bot):
         return root_name if root_name in list_available_modules() else None
 
     async def _global_interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.command is None:
-            return True
-        cog = getattr(interaction.command, "binding", None)
-        mod_name = self._get_cog_module_name(cog)
-        if mod_name and mod_name in self.locked_modules:
-            if interaction.user.id != OWNER_ID:
+        user_id = _get_interaction_user_id(interaction)
+
+        # User-installed variant is strictly restricted to OWNER_ID
+        if interaction.is_user_integration() and user_id != OWNER_ID:
+            if not interaction.response.is_done():
                 await interaction.response.send_message(
-                    f"Module `{mod_name}` is currently locked to the bot owner.",
+                    "Only the bot owner can use user-installed commands.",
                     ephemeral=True,
                 )
+            return False
+
+        # Module lock check (applies to guild-installed / locked modules)
+        if interaction.command is not None:
+            cog = getattr(interaction.command, "binding", None)
+            mod_name = self._get_cog_module_name(cog)
+            if mod_name and mod_name in self.locked_modules and user_id != OWNER_ID:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        f"Module `{mod_name}` is currently locked to the bot owner.",
+                        ephemeral=True,
+                    )
                 return False
+
         return True
 
 
@@ -77,7 +118,7 @@ def list_available_modules() -> list[str]:
     )
 
 
-async def load_all_modules(target_bot: commands.Bot, sync: bool = False) -> None:
+async def load_all_modules(target_bot: ModularBot, sync: bool = False) -> None:
     for mod_name in list_available_modules():
         if mod_name not in target_bot.extensions:
             try:
@@ -85,6 +126,7 @@ async def load_all_modules(target_bot: commands.Bot, sync: bool = False) -> None
                 print(f"[LOADED] {mod_name}")
             except Exception as e:
                 print(f"[ERROR loading {mod_name}] {e}")
+    target_bot._configure_all_app_commands()
     if sync:
         await target_bot.tree.sync()
 
@@ -184,6 +226,7 @@ async def mod_command(ctx: commands.Context, name: str | None = None, action: st
                 return
             try:
                 await bot.load_extension(mod_name)
+                bot._configure_all_app_commands()
                 await bot.tree.sync()
                 await ctx.send(f"Module `{mod_name}` is now **enabled** (synced `/` commands).")
             except Exception as e:
