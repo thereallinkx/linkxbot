@@ -29,7 +29,6 @@ class DM(commands.Cog):
 
     @commands.command(name="dm")
     async def dm_prefix(self, ctx: commands.Context, target: str, *, message: str):
-        """Send a DM to a user by ping or ID: !dm <@user|ID> <message>"""
         user = await self._resolve_user(target)
         if user is None:
             await ctx.send("Invalid user ping or ID. Usage: `!dm <@user|ID> <message>`")
