@@ -51,6 +51,29 @@ async def _owner_only_predicate(ctx: commands.Context) -> bool:
     return _is_owner_id(ctx.author.id if ctx.author else None)
 
 
+def _is_moderation_app_command(cmd: app_commands.Command | app_commands.ContextMenu | None) -> bool:
+    if cmd is None:
+        return False
+    if cmd.name == "modhelp":
+        return True
+    binding = getattr(cmd, "binding", None)
+    if binding is not None and type(binding).__name__ == "Moderation":
+        return True
+    module_name = getattr(cmd, "module", None) or ""
+    return module_name.split(".")[0] == "moderation"
+
+
+def _is_moderation_prefix_context(ctx: commands.Context) -> bool:
+    if ctx.cog is not None and type(ctx.cog).__name__ == "Moderation":
+        return True
+    if ctx.command is not None:
+        cmd_module = (ctx.command.module or "").split(".")[0]
+        if cmd_module == "moderation":
+            return True
+    invoked = (ctx.invoked_with or "").lower()
+    return invoked in {"modhelp", "mhelp", "modguide"}
+
+
 class ModularBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=intents, help_command=None)
@@ -76,14 +99,19 @@ class ModularBot(commands.Bot):
 
     async def _global_interaction_check(self, interaction: discord.Interaction) -> bool:
         user_id = _get_interaction_user_id(interaction)
-        if not _is_owner_id(user_id):
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "[x] Juniper is restricted to its owner.",
-                    ephemeral=True,
-                )
-            return False
-        return True
+        if _is_owner_id(user_id):
+            return True
+
+        # Delegate moderation commands and /modhelp to the Moderation cog's UID staff check
+        if _is_moderation_app_command(interaction.command):
+            return True
+
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                "[x] Juniper is restricted to its owner.",
+                ephemeral=True,
+            )
+        return False
 
 
 bot = ModularBot()
@@ -91,7 +119,12 @@ bot = ModularBot()
 
 @bot.check
 async def global_owner_prefix_check(ctx: commands.Context) -> bool:
-    return await _owner_only_predicate(ctx)
+    if await _owner_only_predicate(ctx):
+        return True
+    # Delegate moderation commands and !modhelp to the Moderation cog's UID staff check
+    if _is_moderation_prefix_context(ctx):
+        return True
+    return False
 
 
 def list_available_modules() -> list[str]:
