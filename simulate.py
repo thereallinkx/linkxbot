@@ -21,7 +21,6 @@ class Simulate(commands.Cog):
         return channel if isinstance(channel, discord.TextChannel) else None
 
     async def _toggle_simulation(self, channel_id: int | None = None) -> str:
-        # Stop if already running
         if self.watched_channel_id is not None:
             stopped_id = self.watched_channel_id
             self.watched_channel_id = None
@@ -39,7 +38,10 @@ class Simulate(commands.Cog):
             return f"Could not find or access output channel `{TARGET_CHANNEL_ID}`."
 
         self.watched_channel_id = source.id
-        return f"Started simulating **#{source.name}** (`{source.id}`) into <#{TARGET_CHANNEL_ID}>. Run the command again to stop."
+        return (
+            f"Started simulating **#{source.name}** (`{source.id}`) into <#{TARGET_CHANNEL_ID}>. "
+            f"Run the command again to stop."
+        )
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -54,14 +56,21 @@ class Simulate(commands.Cog):
             if target is None:
                 return
 
-            content = message.content or "*[attachment/embed]*"
-            speaker = message.author.display_name
-            channel_name = getattr(message.channel, "name", str(message.channel.id))
-            relay_text = f"{speaker} said {content} in {channel_name}"
+            if message.author.id == OWNER_ID:
+                # Your own message: forward without your name or channel tag
+                relay_text = message.content or ""
+            else:
+                content = message.content or "*[attachment/embed]*"
+                speaker = message.author.display_name
+                channel_name = getattr(message.channel, "name", str(message.channel.id))
+                relay_text = f"{speaker} said {content} in {channel_name}"
 
             if message.attachments:
                 urls = "\n".join(att.url for att in message.attachments)
-                relay_text = f"{relay_text}\n{urls}"
+                relay_text = f"{relay_text}\n{urls}".strip()
+
+            if not relay_text:
+                return
 
             if len(relay_text) > 2000:
                 relay_text = relay_text[:1997] + "..."
