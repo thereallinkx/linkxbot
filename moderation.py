@@ -1,958 +1,1608 @@
-import asyncio
+from __future__ import annotations
+
 import datetime
 import re
-import secrets
-from collections import defaultdict, deque
+from typing import Literal
 
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
+
+# Imported from main.py with safe fallbacks so standalone syntax checks still pass
+try:
+    from main import ERROR_DARK, JUNIPER_RED, OWNER_ID, WARN_AMBER, make_feedback_embed
+except ImportError:  # pragma: no cover
+    OWNER_ID = 1192929013669298319
+    JUNIPER_RED = discord.Color.from_rgb(224, 36, 36)
+    WARN_AMBER = discord.Color.from_rgb(241, 196, 15)
+    ERROR_DARK = discord.Color.from_rgb(153, 27, 27)
+
+    def make_feedback_embed(
+        title: str, description: str, color: discord.Color = JUNIPER_RED
+    ) -> discord.Embed:
+        embed = discord.Embed(title=title, description=description, color=color)
+        embed.set_footer(text="Juniper Control System")
+        return embed
 
 
-LOG_CH_ID = 1579874773197127801
-CASE_RE = re.compile(r"Case\s*#(\d{15,21})", re.IGNORECASE)
-Q_ROLE_NAME = "Quarantined"
+MODLOG_CHANNEL_ID = 1579874773197127801
+STAFF_FORUM_CHANNEL_ID = 1579904543905284196
+STAFF_THREAD_ID = 1579906177527980124
 
-C_MAIN = discord.Color.from_rgb(224, 36, 36)
-C_WARN = discord.Color.from_rgb(241, 196, 15)
-C_ERR = discord.Color.from_rgb(153, 27, 27)
-C_OK = discord.Color.from_rgb(46, 204, 113)
-C_INFO = discord.Color.from_rgb(52, 152, 219)
+ActionType = Literal["WARN", "MUTE", "KICK", "BAN", "SOFTBAN"]
+
+ACTION_COLORS: dict[str, discord.Color] = {
+    "WARN": WARN_AMBER,
+    "MUTE": WARN_AMBER,
+    "KICK": JUNIPER_RED,
+    "BAN": ERROR_DARK,
+    "SOFTBAN": JUNIPER_RED,
+}
+
+CASE_TITLE_RE = re.compile(r"^\[(?:VOIDED\s*-\s*)?CASE\s*#(\d+)\]\s*\|\s*([A-Z]+)$")
+USER_ID_RE = re.compile(r"\((\d{15,21})\)")
+DURATION_RE = re.compile(r"^\s*(\d+)\s*([smhdw])\s*$", re.IGNORECASE)
+SNOWFLAKE_RE = re.compile(r"(\d{15,21})")
 
 
-def _new_case_id() -> str:
-    head = str(secrets.randbelow(9) + 1)
-    tail = "".join(str(secrets.randbelow(10)) for _ in range(18))
-    return head + tail
+def _parse_user_id(raw: str | int) -> int | None:
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    match = SNOWFLAKE_RE.search(raw.strip())
+    return int(match.group(1)) if match else None
 
 
-def _parse_time(raw: str | None) -> datetime.timedelta | None:
+def _parse_duration(raw: str | None) -> datetime.timedelta | None:
+    """Parse durations like 10m, 2h, 7d, 1w. Discord timeout max is 28 days."""
     if not raw:
         return None
-    parts = re.findall(r"(\d+)\s*([smhdw])", raw.lower().strip())
-    if not parts:
-        return None
-    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
-    secs = sum(int(num) * mult[unit] for num, unit in parts)
-    if secs <= 0:
-        return None
-    return datetime.timedelta(seconds=min(secs, 28 * 86400))
+    match = DURATION_RE.match(raw)
+    if not match:
+        raise ValueError("Use a duration such as `10m`, `2h`, `7d`, or `1w` (max `28d`).")
+
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    multipliers = {
+        "s": 1,
+        "m": 60,
+        "h": 3600,
+        "d": 86400,
+        "w": 604800,
+    }
+    delta = datetime.timedelta(seconds=amount * multipliers[unit])
+    if delta.total_seconds() <= 0 or delta > datetime.timedelta(days=28):
+        raise ValueError("Mute duration must be greater than `0s` and at most `28d`.")
+    return delta
 
 
-def _neat_embed(
-    title: str,
-    color: discord.Color = C_MAIN,
-    fields: list[tuple[str, str, bool]] | None = None,
-    description: str | None = None,
-    case_id: str | None = None,
+def _extract_case_number(embed: discord.Embed) -> int | None:
+    if not embed.title:
+        return None
+    match = CASE_TITLE_RE.match(embed.title.strip())
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _extract_action(embed: discord.Embed) -> str:
+    if not embed.title:
+        return "UNKNOWN"
+    match = CASE_TITLE_RE.match(embed.title.strip())
+    return match.group(2) if match else "UNKNOWN"
+
+
+def _is_voided(embed: discord.Embed) -> bool:
+    if embed.title and embed.title.strip().startswith("[VOIDED"):
+        return True
+    for field in embed.fields:
+        if field.name.strip().lower() == "status" and "voided" in field.value.lower():
+            return True
+    return False
+
+
+def _extract_target_id(embed: discord.Embed) -> int | None:
+    for field in embed.fields:
+        if field.name.strip().lower() == "target":
+            match = USER_ID_RE.search(field.value)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def _get_field_value(embed: discord.Embed, field_name: str) -> str:
+    target = field_name.strip().lower()
+    for field in embed.fields:
+        if field.name.strip().lower() == target:
+            return field.value
+    return "N/A"
+
+
+def _set_field_value(embed: discord.Embed, field_name: str, new_value: str) -> bool:
+    target = field_name.strip().lower()
+    for idx, field in enumerate(embed.fields):
+        if field.name.strip().lower() == target:
+            embed.set_field_at(
+                idx,
+                name=field.name,
+                value=new_value,
+                inline=field.inline,
+            )
+            return True
+    embed.add_field(name=field_name, value=new_value, inline=False)
+    return True
+
+
+def _parse_staff_lists(content: str) -> tuple[list[int], list[int]]:
+    """Parse High Admins and Moderators IDs from the staff thread message."""
+    high_admins: list[int] = []
+    moderators: list[int] = []
+    section: str | None = None
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        lower = line.lower().rstrip(":")
+        if lower in {"high admins", "high admin"}:
+            section = "high_admins"
+            continue
+        if lower in {"moderators", "moderator", "mods", "mod"}:
+            section = "moderators"
+            continue
+
+        ids_in_line = [int(m) for m in SNOWFLAKE_RE.findall(line)]
+        if not ids_in_line or section is None:
+            continue
+
+        bucket = high_admins if section == "high_admins" else moderators
+        for uid in ids_in_line:
+            if uid not in bucket:
+                bucket.append(uid)
+
+    return high_admins, moderators
+
+
+def _format_staff_lists(high_admins: list[int], moderators: list[int]) -> str:
+    ha_lines = "\n".join(str(uid) for uid in high_admins) if high_admins else "None"
+    mod_lines = "\n".join(str(uid) for uid in moderators) if moderators else "None"
+    return f"High Admins:\n{ha_lines}\nModerators:\n{mod_lines}"
+
+
+def _build_case_embed(
+    *,
+    case_number: int,
+    action: ActionType,
+    target: discord.abc.User,
+    moderator: discord.abc.User,
+    reason: str,
+    guild: discord.Guild | None = None,
+    duration_text: str | None = None,
+    voided: bool = False,
+    void_reason: str | None = None,
 ) -> discord.Embed:
-    emb = discord.Embed(
-        title=title,
-        description=description,
+    title_prefix = f"[VOIDED - CASE #{case_number}]" if voided else f"[CASE #{case_number}]"
+    color = ERROR_DARK if voided else ACTION_COLORS.get(action, JUNIPER_RED)
+
+    embed = discord.Embed(
+        title=f"{title_prefix} | {action}",
         color=color,
         timestamp=discord.utils.utcnow(),
     )
-    if fields:
-        for name, val, inline in fields:
-            emb.add_field(name=name, value=val[:1024], inline=inline)
-    footer_txt = f"Case #{case_id} • Juniper Mod" if case_id else "Juniper Mod"
-    emb.set_footer(text=footer_txt)
-    return emb
+    embed.add_field(
+        name="Target",
+        value=f"{target} (`{target.id}`)",
+        inline=True,
+    )
+    embed.add_field(
+        name="Moderator",
+        value=f"{moderator} (`{moderator.id}`)",
+        inline=True,
+    )
+    embed.add_field(
+        name="Status",
+        value="`VOIDED`" if voided else "`ACTIVE`",
+        inline=True,
+    )
 
+    if duration_text:
+        embed.add_field(name="Duration", value=f"`{duration_text}`", inline=True)
 
-class Moderation(commands.Cog):
-    def __init__(self, bot: commands.Bot):
-        self.bot = bot
-        self._msg_hist: dict[tuple[int, int], deque[float]] = defaultdict(deque)
-        self._mention_hist: dict[tuple[int, int], deque[float]] = defaultdict(deque)
-        self._join_hist: dict[int, deque[float]] = defaultdict(deque)
-        self._nuke_hist: dict[tuple[int, int], deque[float]] = defaultdict(deque)
-        self._cfg: dict[int, dict[str, int | bool]] = defaultdict(
-            lambda: {
-                "antispam": True,
-                "spam_max": 6,
-                "spam_win": 7,
-                "antimention": True,
-                "mention_max": 6,
-                "antiraid": True,
-                "raid_max": 8,
-                "raid_win": 15,
-                "antinuke": True,
-                "nuke_max": 3,
-                "nuke_win": 20,
-                "min_age_days": 3,
-            }
+    if guild:
+        embed.add_field(
+            name="Server",
+            value=f"{guild.name} (`{guild.id}`)",
+            inline=True,
         )
-        self._sweep_task.start()
 
-    def cog_unload(self):
-        self._sweep_task.cancel()
+    embed.add_field(
+        name="Reason",
+        value=reason.strip() if reason.strip() else "*No reason provided*",
+        inline=False,
+    )
 
-    @tasks.loop(minutes=5)
-    async def _sweep_task(self):
-        now = discord.utils.utcnow().timestamp()
-        for store in (self._msg_hist, self._mention_hist, self._nuke_hist):
-            for k in list(store.keys()):
-                dq = store[k]
-                while dq and now - dq[0] > 60:
-                    dq.popleft()
-                if not dq:
-                    del store[k]
-        for gid in list(self._join_hist.keys()):
-            dq = self._join_hist[gid]
-            while dq and now - dq[0] > 60:
-                dq.popleft()
-            if not dq:
-                del self._join_hist[gid]
+    if voided:
+        embed.add_field(
+            name="Void Note",
+            value=void_reason.strip() if void_reason and void_reason.strip() else "*Voided by moderator*",
+            inline=False,
+        )
 
-    async def cog_command_error(self, ctx: commands.Context, error: commands.CommandError):
-        if isinstance(error, commands.HybridCommandError):
-            error = error.original  # type: ignore[assignment]
+    if hasattr(target, "display_avatar") and target.display_avatar:
+        embed.set_thumbnail(url=target.display_avatar.url)
 
-        if isinstance(error, commands.MissingPermissions):
-            perms = ", ".join(p.replace("_", " ").title() for p in error.missing_permissions)
-            await ctx.reply(
-                embed=_neat_embed("[x] Missing Permissions", C_ERR, description=f"Required: `{perms}`"),
-                ephemeral=True,
-            )
-        elif isinstance(error, commands.BotMissingPermissions):
-            perms = ", ".join(p.replace("_", " ").title() for p in error.missing_permissions)
-            await ctx.reply(
-                embed=_neat_embed("[!] Bot Missing Permissions", C_WARN, description=f"Required: `{perms}`"),
-                ephemeral=True,
-            )
-        elif isinstance(error, (commands.MemberNotFound, commands.UserNotFound)):
-            await ctx.reply(
-                embed=_neat_embed("[!] User Not Found", C_WARN, description="Mention a user or pass a valid numeric ID."),
-                ephemeral=True,
-            )
-        elif isinstance(error, commands.ChannelNotFound):
-            await ctx.reply(
-                embed=_neat_embed("[!] Channel Not Found", C_WARN, description="Specify a valid text channel."),
-                ephemeral=True,
-            )
-        elif isinstance(error, commands.MissingRequiredArgument):
-            await ctx.reply(
-                embed=_neat_embed("[!] Missing Argument", C_WARN, description=f"Missing `{error.param.name}`."),
-                ephemeral=True,
-            )
-        elif isinstance(error, commands.BadArgument):
-            await ctx.reply(
-                embed=_neat_embed("[!] Invalid Argument", C_WARN, description=str(error)),
-                ephemeral=True,
-            )
-        else:
-            raise error
+    embed.set_footer(text=f"Juniper Modlogs • Case #{case_number}")
+    return embed
 
-    async def _log_ch(self) -> discord.TextChannel | None:
-        ch = self.bot.get_channel(LOG_CH_ID)
-        if ch is None:
-            try:
-                ch = await self.bot.fetch_channel(LOG_CH_ID)
-            except discord.HTTPException:
-                return None
-        return ch if isinstance(ch, discord.TextChannel) else None
 
-    async def _write_case(
+class PanelActionModal(discord.ui.Modal):
+    """Modal collecting reason (and optional duration for mutes) from the user panel."""
+
+    def __init__(
         self,
-        guild: discord.Guild,
-        action: str,
-        target: discord.abc.Snowflake | str,
-        mod: discord.abc.Snowflake | str,
-        reason: str,
-        color: discord.Color = C_MAIN,
-        duration: str | None = None,
-        extra: str | None = None,
-        dm_user: discord.User | discord.Member | None = None,
-    ) -> tuple[str, discord.Message | None]:
-        cid = _new_case_id()
-        clean_reason = (reason or "No reason provided").strip()
-
-        if dm_user and not dm_user.bot:
-            dm_fields = [("Server", guild.name, True), ("Case", f"`#{cid}`", True)]
-            if duration:
-                dm_fields.append(("Duration", f"`{duration}`", True))
-            dm_fields.append(("Reason", clean_reason, False))
-            try:
-                await dm_user.send(embed=_neat_embed(f"Notice — {action}", color, dm_fields, case_id=cid))
-            except discord.HTTPException:
-                pass
-
-        ch = await self._log_ch()
-        if not ch:
-            return cid, None
-
-        t_str = f"{target.mention} (`{target}` / `{target.id}`)" if isinstance(target, (discord.Member, discord.User)) else str(target)
-        m_str = f"{mod.mention} (`{mod}` / `{mod.id}`)" if isinstance(mod, (discord.Member, discord.User)) else str(mod)
-
-        fields = [("Target", t_str, False), ("Moderator", m_str, False)]
-        if duration:
-            fields.append(("Duration", f"`{duration}`", True))
-        fields.append(("Reason", clean_reason, False))
-        if extra:
-            fields.append(("Meta", extra, False))
-
-        emb = _neat_embed(f"Case #{cid} • {action}", color, fields, case_id=cid)
-        try:
-            msg = await ch.send(embed=emb)
-            return cid, msg
-        except discord.HTTPException:
-            return cid, None
-
-    def _msg_case_id(self, msg: discord.Message) -> str | None:
-        if msg.embeds:
-            e = msg.embeds[0]
-            if e.title:
-                m = CASE_RE.search(e.title)
-                if m:
-                    return m.group(1)
-            if e.footer and e.footer.text:
-                m = CASE_RE.search(e.footer.text)
-                if m:
-                    return m.group(1)
-        if msg.content:
-            m = CASE_RE.search(msg.content)
-            if m:
-                return m.group(1)
-        return None
-
-    async def _find_case(self, ch: discord.TextChannel, case_id: str, limit: int = 1500) -> discord.Message | None:
-        target_id = case_id.lstrip("#").strip()
-        async for msg in ch.history(limit=limit):
-            if self._msg_case_id(msg) == target_id:
-                return msg
-        return None
-
-    async def _cases_for_user(self, ch: discord.TextChannel, user_id: int, limit: int = 1500) -> list[tuple[str, discord.Message]]:
-        out: list[tuple[str, discord.Message]] = []
-        uid_str = str(user_id)
-        async for msg in ch.history(limit=limit):
-            cid = self._msg_case_id(msg)
-            if not cid or not msg.embeds:
-                continue
-            t_val = next((f.value for f in msg.embeds[0].fields if f.name == "Target"), "")
-            if f"`{uid_str}`" in t_val or uid_str in t_val:
-                out.append((cid, msg))
-        return out
-
-    def _check_perms_and_rank(self, actor: discord.Member, victim: discord.Member) -> str | None:
-        if victim.id == actor.id:
-            return "You cannot target yourself."
-        if victim.id == actor.guild.owner_id:
-            return "You cannot target the server owner."
-        if actor.guild.me:
-            if victim.id == actor.guild.me.id:
-                return "I cannot target myself."
-            if victim.top_role >= actor.guild.me.top_role:
-                return "Target role is above or equal to my top role."
-        if actor.id != actor.guild.owner_id and victim.top_role >= actor.top_role:
-            return "Target role is above or equal to your top role."
-        return None
-
-    async def _quarantine_role(self, guild: discord.Guild) -> discord.Role:
-        role = discord.utils.get(guild.roles, name=Q_ROLE_NAME)
-        if role:
-            return role
-        role = await guild.create_role(name=Q_ROLE_NAME, color=C_ERR, reason="Quarantine role setup")
-        for c in guild.channels:
-            try:
-                await c.set_permissions(
-                    role,
-                    view_channel=False,
-                    send_messages=False,
-                    speak=False,
-                    connect=False,
-                    add_reactions=False,
-                )
-            except discord.HTTPException:
-                pass
-        return role
-
-    async def _reply_case(
-        self,
-        ctx: commands.Context,
-        summary: str,
-        cid: str,
-        msg: discord.Message | None,
-        color: discord.Color = C_MAIN,
+        panel_view: UserModPanelView,
+        action: Literal["WARN", "MUTE", "KICK", "BAN"],
     ):
-        desc = f"{summary}\n**Case:** `#{cid}`"
-        if msg:
-            desc += f" • [Log Entry]({msg.jump_url})"
-        await ctx.reply(embed=_neat_embed("[+] Action Logged", color, description=desc, case_id=cid), ephemeral=True)
+        super().__init__(title=f"{action} Action — Target {panel_view.target_id}")
+        self.panel_view = panel_view
+        self.action = action
 
-    @commands.hybrid_command(name="warn", description="Warn a member and log a case.")
-    @commands.guild_only()
-    @commands.has_permissions(moderate_members=True)
-    @app_commands.describe(member="Member to warn", reason="Reason")
-    async def warn(self, ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        err = self._check_perms_and_rank(ctx.author, member)
-        if err:
-            await ctx.reply(embed=_neat_embed("[x] Denied", C_ERR, description=err), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        cid, msg = await self._write_case(ctx.guild, "Warn", member, ctx.author, reason, C_WARN, dm_user=member)
-        await self._reply_case(ctx, f"Warned {member.mention}.", cid, msg, C_WARN)
-
-    @commands.hybrid_command(name="mute", description="Timeout a member for a set duration.")
-    @commands.guild_only()
-    @commands.has_permissions(moderate_members=True)
-    @commands.bot_has_permissions(moderate_members=True)
-    @app_commands.describe(member="Member to mute", duration="Duration (e.g. 10m, 2h, 1d)", reason="Reason")
-    async def mute(self, ctx: commands.Context, member: discord.Member, duration: str = "10m", *, reason: str = "No reason provided"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        err = self._check_perms_and_rank(ctx.author, member)
-        if err:
-            await ctx.reply(embed=_neat_embed("[x] Denied", C_ERR, description=err), ephemeral=True)
-            return
-        td = _parse_time(duration)
-        if not td:
-            await ctx.reply(embed=_neat_embed("[!] Bad Duration", C_WARN, description="Use `s`, `m`, `h`, `d`, or `w` (max `28d`)."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        until = discord.utils.utcnow() + td
-        await member.timeout(until, reason=f"{reason} | By {ctx.author}")
-        cid, msg = await self._write_case(
-            ctx.guild,
-            "Mute",
-            member,
-            ctx.author,
-            reason,
-            C_WARN,
-            duration=duration,
-            extra=f"Ends: <t:{int(until.timestamp())}:R>",
-            dm_user=member,
+        self.reason_input = discord.ui.TextInput(
+            label="Reason",
+            placeholder="Enter moderation reason...",
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=500,
         )
-        await self._reply_case(ctx, f"Muted {member.mention} for `{duration}`.", cid, msg, C_WARN)
+        self.add_item(self.reason_input)
 
-    @commands.hybrid_command(name="unmute", description="Remove timeout from a member.")
-    @commands.guild_only()
-    @commands.has_permissions(moderate_members=True)
-    @commands.bot_has_permissions(moderate_members=True)
-    @app_commands.describe(member="Member to unmute", reason="Reason")
-    async def unmute(self, ctx: commands.Context, member: discord.Member, *, reason: str = "Timeout removed"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        err = self._check_perms_and_rank(ctx.author, member)
-        if err:
-            await ctx.reply(embed=_neat_embed("[x] Denied", C_ERR, description=err), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        await member.timeout(None, reason=f"{reason} | By {ctx.author}")
-        cid, msg = await self._write_case(ctx.guild, "Unmute", member, ctx.author, reason, C_OK)
-        await self._reply_case(ctx, f"Unmuted {member.mention}.", cid, msg, C_OK)
+        self.duration_input: discord.ui.TextInput | None = None
+        if action == "MUTE":
+            self.duration_input = discord.ui.TextInput(
+                label="Duration (e.g. 10m, 2h, 7d, 1w)",
+                placeholder="10m",
+                required=True,
+                max_length=20,
+            )
+            self.add_item(self.duration_input)
 
-    @commands.hybrid_command(name="kick", description="Kick a member from the server.")
-    @commands.guild_only()
-    @commands.has_permissions(kick_members=True)
-    @commands.bot_has_permissions(kick_members=True)
-    @app_commands.describe(member="Member to kick", reason="Reason")
-    async def kick(self, ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        err = self._check_perms_and_rank(ctx.author, member)
-        if err:
-            await ctx.reply(embed=_neat_embed("[x] Denied", C_ERR, description=err), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        cid, msg = await self._write_case(ctx.guild, "Kick", member, ctx.author, reason, C_MAIN, dm_user=member)
-        await member.kick(reason=f"[Case #{cid}] {reason} | By {ctx.author}")
-        await self._reply_case(ctx, f"Kicked `{member}`.", cid, msg, C_MAIN)
-
-    @commands.hybrid_command(name="ban", description="Ban a user from the server.")
-    @commands.guild_only()
-    @commands.has_permissions(ban_members=True)
-    @commands.bot_has_permissions(ban_members=True)
-    @app_commands.describe(user="User or ID to ban", delete_days="Message history days to wipe (0-7)", reason="Reason")
-    async def ban(self, ctx: commands.Context, user: discord.User, delete_days: int = 1, *, reason: str = "No reason provided"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        if not 0 <= delete_days <= 7:
-            await ctx.reply(embed=_neat_embed("[!] Range Error", C_WARN, description="`delete_days` must be `0`–`7`."), ephemeral=True)
-            return
-        m = ctx.guild.get_member(user.id)
-        if m:
-            err = self._check_perms_and_rank(ctx.author, m)
-            if err:
-                await ctx.reply(embed=_neat_embed("[x] Denied", C_ERR, description=err), ephemeral=True)
-                return
-        await ctx.defer(ephemeral=True)
-        cid, msg = await self._write_case(
-            ctx.guild,
-            "Ban",
-            user,
-            ctx.author,
-            reason,
-            C_ERR,
-            extra=f"Purged messages: `{delete_days}d`",
-            dm_user=m or user,
+    async def on_submit(self, interaction: discord.Interaction):
+        reason = (self.reason_input.value or "").strip() or "No reason provided"
+        duration_raw = (self.duration_input.value if self.duration_input else "10m").strip() or "10m"
+        await self.panel_view.execute_panel_action(
+            interaction=interaction,
+            action=self.action,
+            reason=reason,
+            duration_raw=duration_raw,
         )
-        await ctx.guild.ban(user, delete_message_seconds=delete_days * 86400, reason=f"[Case #{cid}] {reason} | By {ctx.author}")
-        await self._reply_case(ctx, f"Banned `{user}` (`{user.id}`).", cid, msg, C_ERR)
 
-    @commands.hybrid_command(name="softban", description="Ban and immediately unban to clear recent messages.")
-    @commands.guild_only()
-    @commands.has_permissions(ban_members=True)
-    @commands.bot_has_permissions(ban_members=True)
-    @app_commands.describe(member="Member to softban", delete_days="Message history days to wipe (1-7)", reason="Reason")
-    async def softban(self, ctx: commands.Context, member: discord.Member, delete_days: int = 1, *, reason: str = "No reason provided"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        if not 1 <= delete_days <= 7:
-            await ctx.reply(embed=_neat_embed("[!] Range Error", C_WARN, description="`delete_days` must be `1`–`7`."), ephemeral=True)
-            return
-        err = self._check_perms_and_rank(ctx.author, member)
-        if err:
-            await ctx.reply(embed=_neat_embed("[x] Denied", C_ERR, description=err), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        cid, msg = await self._write_case(
-            ctx.guild,
-            "Softban",
-            member,
-            ctx.author,
-            reason,
-            C_MAIN,
-            extra=f"Wiped `{delete_days}d` of messages & unbanned",
-            dm_user=member,
+
+class UserModPanelView(discord.ui.View):
+    """Interactive moderation panel for a target user ID showing logs and allowed actions."""
+
+    def __init__(
+        self,
+        cog: Moderation,
+        guild: discord.Guild | None,
+        requester_id: int,
+        target_id: int,
+        can_high_mod: bool,
+    ):
+        super().__init__(timeout=240)
+        self.cog = cog
+        self.guild = guild
+        self.requester_id = requester_id
+        self.target_id = target_id
+        self.can_high_mod = can_high_mod
+        self._build_buttons()
+
+    def _build_buttons(self):
+        self.clear_items()
+
+        warn_btn = discord.ui.Button(
+            label="Warn",
+            style=discord.ButtonStyle.secondary,
+            row=0,
         )
-        await ctx.guild.ban(member, delete_message_seconds=delete_days * 86400, reason=f"[Case #{cid}] Softban: {reason}")
-        await ctx.guild.unban(member, reason=f"[Case #{cid}] Softban lift")
-        await self._reply_case(ctx, f"Softbanned `{member}`.", cid, msg, C_MAIN)
+        warn_btn.callback = self._on_warn
+        self.add_item(warn_btn)
 
-    @commands.hybrid_command(name="tempban", description="Ban a user for a set duration.")
-    @commands.guild_only()
-    @commands.has_permissions(ban_members=True)
-    @commands.bot_has_permissions(ban_members=True)
-    @app_commands.describe(user="User to tempban", duration="Duration (e.g. 1h, 1d, 7d)", delete_days="Days to wipe (0-7)", reason="Reason")
-    async def tempban(self, ctx: commands.Context, user: discord.User, duration: str, delete_days: int = 1, *, reason: str = "No reason provided"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        if not 0 <= delete_days <= 7:
-            await ctx.reply(embed=_neat_embed("[!] Range Error", C_WARN, description="`delete_days` must be `0`–`7`."), ephemeral=True)
-            return
-        m = ctx.guild.get_member(user.id)
-        if m:
-            err = self._check_perms_and_rank(ctx.author, m)
-            if err:
-                await ctx.reply(embed=_neat_embed("[x] Denied", C_ERR, description=err), ephemeral=True)
-                return
-        td = _parse_time(duration)
-        if not td:
-            await ctx.reply(embed=_neat_embed("[!] Bad Duration", C_WARN, description="Use `s`, `m`, `h`, `d`, or `w` (max `28d`)."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        ends_at = discord.utils.utcnow() + td
-        cid, msg = await self._write_case(
-            ctx.guild,
-            "Tempban",
-            user,
-            ctx.author,
-            reason,
-            C_ERR,
-            duration=duration,
-            extra=f"Unban: <t:{int(ends_at.timestamp())}:R>",
-            dm_user=m or user,
+        mute_btn = discord.ui.Button(
+            label="Mute",
+            style=discord.ButtonStyle.secondary,
+            disabled=self.guild is None,
+            row=0,
         )
-        await ctx.guild.ban(user, delete_message_seconds=delete_days * 86400, reason=f"[Case #{cid}] Tempban ({duration}): {reason}")
+        mute_btn.callback = self._on_mute
+        self.add_item(mute_btn)
 
-        guild = ctx.guild
+        kick_btn = discord.ui.Button(
+            label="Kick",
+            style=discord.ButtonStyle.danger,
+            disabled=(not self.can_high_mod) or (self.guild is None),
+            row=0,
+        )
+        kick_btn.callback = self._on_kick
+        self.add_item(kick_btn)
 
-        async def _lift_ban():
-            await asyncio.sleep(td.total_seconds())
+        ban_btn = discord.ui.Button(
+            label="Ban",
+            style=discord.ButtonStyle.danger,
+            disabled=(not self.can_high_mod) or (self.guild is None),
+            row=0,
+        )
+        ban_btn.callback = self._on_ban
+        self.add_item(ban_btn)
+
+        refresh_btn = discord.ui.Button(
+            label="Refresh Logs",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        refresh_btn.callback = self._on_refresh
+        self.add_item(refresh_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.requester_id:
+            await interaction.response.send_message(
+                embed=make_feedback_embed(
+                    "[x] Panel Locked",
+                    "Only the staff member who opened this panel can use its buttons.",
+                    ERROR_DARK,
+                ),
+                ephemeral=True,
+            )
+            return False
+
+        # Re-check live staff list on every click
+        allowed, is_ha = await self.cog._get_access_tier(interaction.user)
+        if not allowed:
+            await interaction.response.send_message(
+                embed=make_feedback_embed(
+                    "[x] Access Revoked",
+                    "You are no longer on the allowed moderation list.",
+                    ERROR_DARK,
+                ),
+                ephemeral=True,
+            )
+            return False
+
+        self.can_high_mod = is_ha
+        self._build_buttons()
+        return True
+
+    async def _open_modal(
+        self,
+        interaction: discord.Interaction,
+        action: Literal["WARN", "MUTE", "KICK", "BAN"],
+    ):
+        if action in {"KICK", "BAN"} and not self.can_high_mod:
+            await interaction.response.send_message(
+                embed=make_feedback_embed(
+                    "[x] High Admin Required",
+                    "Moderators can only **Warn** and **Mute**. **Kick** and **Ban** require High Admin or Owner.",
+                    ERROR_DARK,
+                ),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(PanelActionModal(self, action))
+
+    async def _on_warn(self, interaction: discord.Interaction):
+        await self._open_modal(interaction, "WARN")
+
+    async def _on_mute(self, interaction: discord.Interaction):
+        await self._open_modal(interaction, "MUTE")
+
+    async def _on_kick(self, interaction: discord.Interaction):
+        await self._open_modal(interaction, "KICK")
+
+    async def _on_ban(self, interaction: discord.Interaction):
+        await self._open_modal(interaction, "BAN")
+
+    async def _on_refresh(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        embed = await self.cog.build_user_panel_embed(
+            guild=self.guild,
+            actor=interaction.user,
+            target_id=self.target_id,
+            can_high_mod=self.can_high_mod,
+        )
+        await interaction.edit_original_response(embed=embed, view=self)
+
+    async def execute_panel_action(
+        self,
+        *,
+        interaction: discord.Interaction,
+        action: Literal["WARN", "MUTE", "KICK", "BAN"],
+        reason: str,
+        duration_raw: str,
+    ):
+        await interaction.response.defer(ephemeral=True)
+        allowed, is_ha = await self.cog._get_access_tier(interaction.user)
+        if not allowed:
+            await interaction.followup.send(
+                embed=make_feedback_embed(
+                    "[x] Access Denied",
+                    "You are not on the allowed moderation list.",
+                    ERROR_DARK,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        if action in {"KICK", "BAN"} and not is_ha:
+            await interaction.followup.send(
+                embed=make_feedback_embed(
+                    "[x] High Admin Required",
+                    "Moderators can only **Warn** and **Mute**. **Kick** and **Ban** require High Admin or Owner.",
+                    ERROR_DARK,
+                ),
+                ephemeral=True,
+            )
+            return
+
+        target_user: discord.abc.User | None = None
+        if self.guild:
+            target_user = self.guild.get_member(self.target_id)
+            if target_user is None:
+                try:
+                    target_user = await self.guild.fetch_member(self.target_id)
+                except discord.NotFound:
+                    target_user = None
+                except discord.HTTPException:
+                    target_user = None
+
+        if target_user is None:
             try:
-                await guild.unban(user, reason=f"[Case #{cid}] Tempban expired")
-                await self._write_case(guild, "Auto-Unban", user, self.bot.user or "System", f"Tempban `{duration}` elapsed", C_OK, extra=f"Ref: `#{cid}`")
-            except discord.HTTPException:
-                pass
+                target_user = await self.cog.bot.fetch_user(self.target_id)
+            except discord.NotFound:
+                target_user = discord.Object(id=self.target_id)  # type: ignore[assignment]
 
-        self.bot.loop.create_task(_lift_ban())
-        await self._reply_case(ctx, f"Tempbanned `{user}` for `{duration}`.", cid, msg, C_ERR)
-
-    @commands.hybrid_command(name="unban", description="Unban a user by numeric ID.")
-    @commands.guild_only()
-    @commands.has_permissions(ban_members=True)
-    @commands.bot_has_permissions(ban_members=True)
-    @app_commands.describe(user_id="Numeric user ID", reason="Reason")
-    async def unban(self, ctx: commands.Context, user_id: str, *, reason: str = "Ban lifted"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        raw_id = user_id.strip("<@!>")
-        if not raw_id.isdigit():
-            await ctx.reply(embed=_neat_embed("[!] Invalid ID", C_WARN, description="Enter a numeric user ID."), ephemeral=True)
-            return
-        uid = int(raw_id)
-        await ctx.defer(ephemeral=True)
         try:
-            entry = await ctx.guild.fetch_ban(discord.Object(id=uid))
-            await ctx.guild.unban(entry.user, reason=f"{reason} | By {ctx.author}")
-            target_ref: discord.abc.Snowflake | str = entry.user
-        except discord.NotFound:
-            await ctx.reply(embed=_neat_embed("[!] Not Banned", C_WARN, description=f"No active ban for `{uid}`."), ephemeral=True)
-            return
-        cid, msg = await self._write_case(ctx.guild, "Unban", target_ref, ctx.author, reason, C_OK)
-        await self._reply_case(ctx, f"Unbanned `{uid}`.", cid, msg, C_OK)
+            if action == "WARN":
+                ok, msg = await self.cog._perform_warn(
+                    guild=self.guild,
+                    moderator=interaction.user,
+                    target=target_user,
+                    reason=reason,
+                )
+            elif action == "MUTE":
+                if self.guild is None or not isinstance(target_user, discord.Member):
+                    ok, msg = False, "Target must be an active member in the server to mute."
+                else:
+                    ok, msg = await self.cog._perform_mute(
+                        guild=self.guild,
+                        moderator=interaction.user,
+                        target=target_user,
+                        duration_raw=duration_raw,
+                        reason=reason,
+                    )
+            elif action == "KICK":
+                if self.guild is None or not isinstance(target_user, discord.Member):
+                    ok, msg = False, "Target must be an active member in the server to kick."
+                else:
+                    ok, msg = await self.cog._perform_kick(
+                        guild=self.guild,
+                        moderator=interaction.user,
+                        target=target_user,
+                        reason=reason,
+                    )
+            elif action == "BAN":
+                if self.guild is None:
+                    ok, msg = False, "Ban requires a server context."
+                else:
+                    ok, msg = await self.cog._perform_ban(
+                        guild=self.guild,
+                        moderator=interaction.user,
+                        target=target_user,
+                        delete_days=0,
+                        reason=reason,
+                    )
+            else:
+                ok, msg = False, "Unknown action."
+        except discord.Forbidden:
+            ok, msg = False, "Discord rejected the action due to missing bot permissions or role hierarchy."
+        except discord.HTTPException as exc:
+            ok, msg = False, f"Discord API error: `{exc}`"
 
-    @commands.hybrid_command(name="quarantine", description="Strip roles and quarantine a member.")
-    @commands.guild_only()
-    @commands.has_permissions(moderate_members=True, manage_roles=True)
-    @commands.bot_has_permissions(manage_roles=True, manage_channels=True)
-    @app_commands.describe(member="Member to quarantine", reason="Reason")
-    async def quarantine(self, ctx: commands.Context, member: discord.Member, *, reason: str = "Quarantined"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        err = self._check_perms_and_rank(ctx.author, member)
-        if err:
-            await ctx.reply(embed=_neat_embed("[x] Denied", C_ERR, description=err), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        qrole = await self._quarantine_role(ctx.guild)
-        stripped = [
-            r
-            for r in member.roles
-            if r != ctx.guild.default_role and not r.managed and ctx.guild.me and r < ctx.guild.me.top_role
-        ]
-        ids_csv = ",".join(str(r.id) for r in stripped) or "none"
-        if stripped:
-            await member.remove_roles(*stripped, reason=f"Quarantine: {reason}")
-        await member.add_roles(qrole, reason=f"Quarantine: {reason}")
-        cid, msg = await self._write_case(ctx.guild, "Quarantine", member, ctx.author, reason, C_ERR, extra=f"SavedRoles:[{ids_csv}]")
-        await self._reply_case(ctx, f"Quarantined {member.mention}.", cid, msg, C_ERR)
+        self.can_high_mod = is_ha
+        self._build_buttons()
 
-    @commands.hybrid_command(name="unquarantine", description="Remove quarantine and restore roles from log cache.")
-    @commands.guild_only()
-    @commands.has_permissions(moderate_members=True, manage_roles=True)
-    @commands.bot_has_permissions(manage_roles=True)
-    @app_commands.describe(member="Member to release", reason="Reason")
-    async def unquarantine(self, ctx: commands.Context, member: discord.Member, *, reason: str = "Released"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        err = self._check_perms_and_rank(ctx.author, member)
-        if err:
-            await ctx.reply(embed=_neat_embed("[x] Denied", C_ERR, description=err), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        qrole = discord.utils.get(ctx.guild.roles, name=Q_ROLE_NAME)
-        if qrole and qrole in member.roles:
-            await member.remove_roles(qrole, reason=reason)
-
-        restored: list[str] = []
-        ch = await self._log_ch()
-        if ch:
-            for _, msg in await self._cases_for_user(ch, member.id, limit=500):
-                if not msg.embeds:
-                    continue
-                title = (msg.embeds[0].title or "").upper()
-                if "QUARANTINE" in title and "UNQUARANTINE" not in title:
-                    meta = next((f.value for f in msg.embeds[0].fields if f.name == "Meta"), "")
-                    m = re.search(r"SavedRoles:\[([^\]]*)\]", meta)
-                    if m and m.group(1) != "none":
-                        roles = [
-                            r
-                            for rid in m.group(1).split(",")
-                            if rid.strip().isdigit()
-                            and (r := ctx.guild.get_role(int(rid))) is not None
-                            and not r.managed
-                            and ctx.guild.me
-                            and r < ctx.guild.me.top_role
-                        ]
-                        if roles:
-                            await member.add_roles(*roles, reason=reason)
-                            restored = [r.name for r in roles]
-                    break
-
-        cid, msg = await self._write_case(
-            ctx.guild,
-            "Unquarantine",
-            member,
-            ctx.author,
-            reason,
-            C_OK,
-            extra=f"Restored: {', '.join(restored) or 'none'}",
+        panel_embed = await self.cog.build_user_panel_embed(
+            guild=self.guild,
+            actor=interaction.user,
+            target_id=self.target_id,
+            can_high_mod=self.can_high_mod,
         )
-        await self._reply_case(ctx, f"Unquarantined {member.mention}.", cid, msg, C_OK)
+        if interaction.message:
+            await interaction.message.edit(embed=panel_embed, view=self)
 
-    @commands.hybrid_command(name="lock", description="Lock a text channel for @everyone.")
-    @commands.guild_only()
-    @commands.has_permissions(manage_channels=True)
-    @commands.bot_has_permissions(manage_channels=True)
-    @app_commands.describe(channel="Channel to lock", reason="Reason")
-    async def lock(self, ctx: commands.Context, channel: discord.TextChannel | None = None, *, reason: str = "Channel locked"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        ch = channel or (ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None)
-        if not ch:
-            await ctx.reply(embed=_neat_embed("[!] Channel Required", C_WARN, description="Run in a text channel or pass one."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        ow = ch.overwrites_for(ctx.guild.default_role)
-        ow.send_messages = False
-        await ch.set_permissions(ctx.guild.default_role, overwrite=ow, reason=f"{reason} | By {ctx.author}")
-        cid, msg = await self._write_case(ctx.guild, "Lock", ch.mention, ctx.author, reason, C_INFO)
-        await ch.send(embed=_neat_embed("[#] Channel Locked", C_MAIN, description=reason, case_id=cid))
-        await self._reply_case(ctx, f"Locked {ch.mention}.", cid, msg, C_INFO)
-
-    @commands.hybrid_command(name="unlock", description="Unlock a locked text channel.")
-    @commands.guild_only()
-    @commands.has_permissions(manage_channels=True)
-    @commands.bot_has_permissions(manage_channels=True)
-    @app_commands.describe(channel="Channel to unlock", reason="Reason")
-    async def unlock(self, ctx: commands.Context, channel: discord.TextChannel | None = None, *, reason: str = "Channel unlocked"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        ch = channel or (ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None)
-        if not ch:
-            await ctx.reply(embed=_neat_embed("[!] Channel Required", C_WARN, description="Run in a text channel or pass one."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        ow = ch.overwrites_for(ctx.guild.default_role)
-        ow.send_messages = None
-        await ch.set_permissions(ctx.guild.default_role, overwrite=ow, reason=f"{reason} | By {ctx.author}")
-        cid, msg = await self._write_case(ctx.guild, "Unlock", ch.mention, ctx.author, reason, C_OK)
-        await ch.send(embed=_neat_embed("[+] Channel Unlocked", C_OK, description=reason, case_id=cid))
-        await self._reply_case(ctx, f"Unlocked {ch.mention}.", cid, msg, C_OK)
-
-    @commands.hybrid_command(name="slowmode", description="Set channel slowmode (0-21600s).")
-    @commands.guild_only()
-    @commands.has_permissions(manage_channels=True)
-    @commands.bot_has_permissions(manage_channels=True)
-    @app_commands.describe(seconds="Delay in seconds (0 to clear)", channel="Target channel", reason="Reason")
-    async def slowmode(self, ctx: commands.Context, seconds: int, channel: discord.TextChannel | None = None, *, reason: str = "Slowmode updated"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        if not 0 <= seconds <= 21600:
-            await ctx.reply(embed=_neat_embed("[!] Range Error", C_WARN, description="Use `0`–`21600` seconds."), ephemeral=True)
-            return
-        ch = channel or (ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None)
-        if not ch:
-            await ctx.reply(embed=_neat_embed("[!] Channel Required", C_WARN, description="Run in a text channel or pass one."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        await ch.edit(slowmode_delay=seconds, reason=f"{reason} | By {ctx.author}")
-        cid, msg = await self._write_case(ctx.guild, "Slowmode", ch.mention, ctx.author, reason, C_INFO, duration=f"{seconds}s")
-        await self._reply_case(ctx, f"Slowmode in {ch.mention} set to `{seconds}s`.", cid, msg, C_INFO)
-
-    @commands.hybrid_command(name="purge", description="Delete recent messages (1-100).")
-    @commands.guild_only()
-    @commands.has_permissions(manage_messages=True)
-    @commands.bot_has_permissions(manage_messages=True, read_message_history=True)
-    @app_commands.describe(amount="Number of messages (1-100)", member="Filter to member", reason="Reason")
-    async def purge(self, ctx: commands.Context, amount: int, member: discord.Member | None = None, *, reason: str = "Bulk purge"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        if not 1 <= amount <= 100:
-            await ctx.reply(embed=_neat_embed("[!] Range Error", C_WARN, description="Amount must be `1`–`100`."), ephemeral=True)
-            return
-        if not isinstance(ctx.channel, discord.TextChannel) or ctx.channel.id == LOG_CH_ID:
-            await ctx.reply(embed=_neat_embed("[x] Blocked", C_ERR, description="Cannot purge this channel."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        if ctx.message:
-            try:
-                await ctx.message.delete()
-            except discord.HTTPException:
-                pass
-        pred = (lambda m: m.author.id == member.id) if member else None
-        deleted = await ctx.channel.purge(limit=amount, check=pred)
-        cid, msg = await self._write_case(
-            ctx.guild,
-            "Purge",
-            member or ctx.channel.mention,
-            ctx.author,
-            reason,
-            C_INFO,
-            extra=f"Removed `{len(deleted)}` message(s) in {ctx.channel.mention}",
-        )
-        await ctx.send(embed=_neat_embed("[~] Messages Purged", C_INFO, description=f"Deleted `{len(deleted)}` message(s).", case_id=cid), delete_after=6)
-        if msg:
-            await ctx.reply(embed=_neat_embed("[+] Action Logged", C_INFO, description=f"[Log Entry]({msg.jump_url})", case_id=cid), ephemeral=True)
-
-    @commands.hybrid_command(name="nuke", description="Recreate a channel to wipe all messages.")
-    @commands.guild_only()
-    @commands.has_permissions(administrator=True)
-    @commands.bot_has_permissions(manage_channels=True)
-    @app_commands.describe(channel="Channel to nuke", reason="Reason")
-    async def nuke(self, ctx: commands.Context, channel: discord.TextChannel | None = None, *, reason: str = "Channel nuked"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        ch = channel or (ctx.channel if isinstance(ctx.channel, discord.TextChannel) else None)
-        if not ch or ch.id == LOG_CH_ID:
-            await ctx.reply(embed=_neat_embed("[x] Blocked", C_ERR, description="Invalid or protected channel."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        cloned = await ch.clone(reason=f"Nuke: {reason} | By {ctx.author}")
-        await cloned.edit(position=ch.position)
-        await ch.delete(reason=f"Nuke: {reason} | By {ctx.author}")
-        cid, msg = await self._write_case(ctx.guild, "Nuke", f"#{cloned.name} (`{cloned.id}`)", ctx.author, reason, C_ERR)
-        await cloned.send(embed=_neat_embed("[!] Channel Nuked", C_ERR, description=reason, case_id=cid))
-        if cloned.id != ctx.channel.id:
-            await self._reply_case(ctx, f"Nuked {cloned.mention}.", cid, msg, C_ERR)
-
-    @commands.hybrid_command(name="case", description="Fetch a case from log channel 1579874773197127801.")
-    @commands.guild_only()
-    @commands.has_permissions(moderate_members=True)
-    @app_commands.describe(case_id="Case ID")
-    async def case(self, ctx: commands.Context, case_id: str):
-        ch = await self._log_ch()
-        if not ch:
-            await ctx.reply(embed=_neat_embed("[x] Log Unavailable", C_ERR, description=f"Cannot access `{LOG_CH_ID}`."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        msg = await self._find_case(ch, case_id)
-        if not msg or not msg.embeds:
-            await ctx.reply(embed=_neat_embed("[!] Not Found", C_WARN, description=f"Case `#{case_id.lstrip('#')}` not found."), ephemeral=True)
-            return
-        emb = msg.embeds[0].copy()
-        emb.add_field(name="Source", value=f"[Jump]({msg.jump_url})", inline=False)
-        await ctx.reply(embed=emb, ephemeral=True)
-
-    @commands.hybrid_command(name="reason", description="Update the reason on an existing case.")
-    @commands.guild_only()
-    @commands.has_permissions(moderate_members=True)
-    @app_commands.describe(case_id="Case ID", new_reason="Updated reason")
-    async def reason(self, ctx: commands.Context, case_id: str, *, new_reason: str):
-        assert isinstance(ctx.author, discord.Member)
-        ch = await self._log_ch()
-        if not ch:
-            await ctx.reply(embed=_neat_embed("[x] Log Unavailable", C_ERR, description=f"Cannot access `{LOG_CH_ID}`."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        msg = await self._find_case(ch, case_id)
-        if not msg or not msg.embeds:
-            await ctx.reply(embed=_neat_embed("[!] Not Found", C_WARN, description=f"Case `#{case_id.lstrip('#')}` not found."), ephemeral=True)
-            return
-        emb = msg.embeds[0].copy()
-        for idx, f in enumerate(emb.fields):
-            if f.name == "Reason":
-                emb.set_field_at(idx, name="Reason", value=new_reason[:1024], inline=False)
-                break
-        emb.add_field(name="Updated By", value=f"{ctx.author.mention} • <t:{int(discord.utils.utcnow().timestamp())}:R>", inline=False)
-        await msg.edit(embed=emb)
-        await ctx.reply(embed=_neat_embed("[+] Reason Updated", C_OK, description=f"Updated `#{case_id.lstrip('#')}`.", case_id=case_id.lstrip("#")), ephemeral=True)
-
-    @commands.hybrid_command(name="delcase", description="Delete a case from the log channel.")
-    @commands.guild_only()
-    @commands.has_permissions(administrator=True)
-    @app_commands.describe(case_id="Case ID", reason="Reason")
-    async def delcase(self, ctx: commands.Context, case_id: str, *, reason: str = "Case removed"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        ch = await self._log_ch()
-        if not ch:
-            await ctx.reply(embed=_neat_embed("[x] Log Unavailable", C_ERR, description=f"Cannot access `{LOG_CH_ID}`."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        msg = await self._find_case(ch, case_id)
-        if not msg:
-            await ctx.reply(embed=_neat_embed("[!] Not Found", C_WARN, description=f"Case `#{case_id.lstrip('#')}` not found."), ephemeral=True)
-            return
-        clean = case_id.lstrip("#").strip()
-        await msg.delete()
-        await self._write_case(ctx.guild, "Case Deleted", f"Case `#{clean}`", ctx.author, reason, C_INFO)
-        await ctx.reply(embed=_neat_embed("[~] Case Deleted", C_INFO, description=f"Removed `#{clean}`.", case_id=clean), ephemeral=True)
-
-    @commands.hybrid_command(name="history", description="Show cases for a user from the log channel.")
-    @commands.guild_only()
-    @commands.has_permissions(moderate_members=True)
-    @app_commands.describe(user="User or ID")
-    async def history(self, ctx: commands.Context, user: discord.User):
-        ch = await self._log_ch()
-        if not ch:
-            await ctx.reply(embed=_neat_embed("[x] Log Unavailable", C_ERR, description=f"Cannot access `{LOG_CH_ID}`."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        rows = await self._cases_for_user(ch, user.id, limit=1500)
-        if not rows:
-            await ctx.reply(embed=_neat_embed(f"History • {user}", C_INFO, description=f"No cases found for `{user}` (`{user.id}`)."), ephemeral=True)
-            return
-        fields: list[tuple[str, str, bool]] = []
-        for cid, msg in rows[:15]:
-            hdr = msg.embeds[0].title if msg.embeds and msg.embeds[0].title else f"Case #{cid}"
-            rsn = next((f.value for f in msg.embeds[0].fields if f.name == "Reason"), "No reason") if msg.embeds else "No reason"
-            fields.append((hdr, f"{rsn[:100]} • [Jump]({msg.jump_url})", False))
-        await ctx.reply(
-            embed=_neat_embed(f"History • {user}", C_MAIN, fields, description=f"Matched `{len(rows)}` case(s) for `{user.id}`."),
+        await interaction.followup.send(
+            embed=make_feedback_embed(
+                f"[+] {action} Executed" if ok else "[!] Action Failed",
+                msg,
+                JUNIPER_RED if ok else ERROR_DARK,
+            ),
             ephemeral=True,
         )
 
-    @commands.hybrid_command(name="clearhistory", description="Delete all cases for a user from the log channel.")
-    @commands.guild_only()
-    @commands.has_permissions(administrator=True)
-    @app_commands.describe(user="User or ID", reason="Reason")
-    async def clearhistory(self, ctx: commands.Context, user: discord.User, *, reason: str = "History cleared"):
-        assert ctx.guild and isinstance(ctx.author, discord.Member)
-        ch = await self._log_ch()
-        if not ch:
-            await ctx.reply(embed=_neat_embed("[x] Log Unavailable", C_ERR, description=f"Cannot access `{LOG_CH_ID}`."), ephemeral=True)
-            return
-        await ctx.defer(ephemeral=True)
-        rows = await self._cases_for_user(ch, user.id, limit=1500)
-        count = 0
-        for _, msg in rows:
-            try:
-                await msg.delete()
-                count += 1
-            except discord.HTTPException:
-                pass
-        cid, _ = await self._write_case(ctx.guild, "History Cleared", user, ctx.author, reason, C_INFO, extra=f"Deleted `{count}` entry(s)")
-        await ctx.reply(embed=_neat_embed("[~] History Cleared", C_INFO, description=f"Deleted `{count}` case(s) for `{user}`.", case_id=cid), ephemeral=True)
 
-    @commands.hybrid_command(name="automod", description="Configure spam, mention, raid, nuke, and age guards.")
-    @commands.guild_only()
-    @commands.has_permissions(administrator=True)
-    @app_commands.describe(
-        antispam="Toggle anti-spam",
-        antimention="Toggle mass-mention guard",
-        antiraid="Toggle anti-raid",
-        antinuke="Toggle anti-nuke",
-        min_age_days="Minimum account age in days (0 disables)",
-    )
-    async def automod(
+class Moderation(commands.Cog):
+    """Moderation commands & panel backed directly by Discord channels/threads as source of truth."""
+
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+
+    async def _resolve_modlog_channel(self) -> discord.TextChannel:
+        channel = self.bot.get_channel(MODLOG_CHANNEL_ID)
+        if channel is None:
+            channel = await self.bot.fetch_channel(MODLOG_CHANNEL_ID)
+        if not isinstance(channel, discord.TextChannel):
+            raise RuntimeError(f"Modlog channel `{MODLOG_CHANNEL_ID}` is not a text channel.")
+        return channel
+
+    async def _resolve_staff_thread(self) -> discord.Thread:
+        thread = self.bot.get_channel(STAFF_THREAD_ID)
+        if thread is None:
+            thread = await self.bot.fetch_channel(STAFF_THREAD_ID)
+        if not isinstance(thread, discord.Thread):
+            raise RuntimeError(f"Staff thread `{STAFF_THREAD_ID}` is not a forum/text thread.")
+        if thread.parent_id and thread.parent_id != STAFF_FORUM_CHANNEL_ID:
+            raise RuntimeError(
+                f"Thread `{STAFF_THREAD_ID}` is not inside forum `{STAFF_FORUM_CHANNEL_ID}`."
+            )
+        return thread
+
+    async def _get_staff_state(
         self,
-        ctx: commands.Context,
-        antispam: bool | None = None,
-        antimention: bool | None = None,
-        antiraid: bool | None = None,
-        antinuke: bool | None = None,
-        min_age_days: int | None = None,
-    ):
-        assert ctx.guild
-        cfg = self._cfg[ctx.guild.id]
-        if antispam is not None:
-            cfg["antispam"] = antispam
-        if antimention is not None:
-            cfg["antimention"] = antimention
-        if antiraid is not None:
-            cfg["antiraid"] = antiraid
-        if antinuke is not None:
-            cfg["antinuke"] = antinuke
-        if min_age_days is not None and 0 <= min_age_days <= 365:
-            cfg["min_age_days"] = min_age_days
+    ) -> tuple[discord.Thread, discord.Message | None, list[int], list[int]]:
+        """Read the latest staff list state directly from the thread message history."""
+        thread = await self._resolve_staff_thread()
+        bot_id = self.bot.user.id if self.bot.user else None
 
-        lines = "\n".join(f"`{k}`: **{v}**" for k, v in cfg.items())
-        await ctx.reply(embed=_neat_embed("[+] Guard Config", C_MAIN, description=lines), ephemeral=True)
+        async for message in thread.history(limit=25):
+            if bot_id is not None and message.author.id != bot_id:
+                continue
+            if "high admins" in message.content.lower() or "moderators" in message.content.lower():
+                high_admins, moderators = _parse_staff_lists(message.content)
+                return thread, message, high_admins, moderators
+
+        return thread, None, [], []
+
+    async def _save_staff_state(
+        self,
+        thread: discord.Thread,
+        existing_msg: discord.Message | None,
+        high_admins: list[int],
+        moderators: list[int],
+    ) -> None:
+        formatted = _format_staff_lists(high_admins, moderators)
+        if existing_msg is not None:
+            await existing_msg.edit(content=formatted)
+        else:
+            await thread.send(content=formatted)
+
+    async def _add_high_admin(self, user_id: int) -> tuple[bool, str]:
+        thread, msg, high_admins, moderators = await self._get_staff_state()
+        if user_id in high_admins:
+            return False, f"`{user_id}` is already listed under **High Admins**."
+
+        if user_id in moderators:
+            moderators.remove(user_id)
+        high_admins.append(user_id)
+
+        await self._save_staff_state(thread, msg, high_admins, moderators)
+        return True, f"Added `{user_id}` to **High Admins** in <#{STAFF_THREAD_ID}>."
+
+    async def _add_moderator(self, user_id: int) -> tuple[bool, str]:
+        thread, msg, high_admins, moderators = await self._get_staff_state()
+        if user_id in high_admins:
+            return False, f"`{user_id}` is already a **High Admin** (higher access than Moderator)."
+        if user_id in moderators:
+            return False, f"`{user_id}` is already listed under **Moderators**."
+
+        moderators.append(user_id)
+        await self._save_staff_state(thread, msg, high_admins, moderators)
+        return True, f"Added `{user_id}` to **Moderators** in <#{STAFF_THREAD_ID}>."
+
+    async def _remove_staff(self, user_id: int) -> tuple[bool, str]:
+        thread, msg, high_admins, moderators = await self._get_staff_state()
+        removed_from: list[str] = []
+
+        if user_id in high_admins:
+            high_admins.remove(user_id)
+            removed_from.append("High Admins")
+        if user_id in moderators:
+            moderators.remove(user_id)
+            removed_from.append("Moderators")
+
+        if not removed_from:
+            return False, f"`{user_id}` is not on the **High Admins** or **Moderators** list."
+
+        await self._save_staff_state(thread, msg, high_admins, moderators)
+        return True, (
+            f"Removed `{user_id}` from **{', '.join(removed_from)}** in <#{STAFF_THREAD_ID}>."
+        )
+
+    async def _get_access_tier(self, user: discord.abc.User | None) -> tuple[bool, bool]:
+        """Return (can_moderate, is_high_admin_or_owner)."""
+        if user is None:
+            return False, False
+        if user.id == OWNER_ID:
+            return True, True
+        _, _, high_admins, moderators = await self._get_staff_state()
+        is_ha = user.id in high_admins
+        is_mod = user.id in moderators
+        return (is_ha or is_mod), is_ha
+
+    async def _can_moderate(self, user: discord.abc.User | None) -> bool:
+        allowed, _ = await self._get_access_tier(user)
+        return allowed
+
+    async def _is_high_admin_or_owner(self, user: discord.abc.User | None) -> bool:
+        _, is_ha = await self._get_access_tier(user)
+        return is_ha
+
+    async def build_user_panel_embed(
+        self,
+        *,
+        guild: discord.Guild | None,
+        actor: discord.abc.User,
+        target_id: int,
+        can_high_mod: bool,
+    ) -> discord.Embed:
+        channel = await self._resolve_modlog_channel()
+        all_cases = await self._fetch_all_cases(channel)
+
+        user_cases = [
+            (case_num, embed)
+            for case_num, _, embed in all_cases
+            if _extract_target_id(embed) == target_id
+        ]
+        active_count = sum(1 for _, e in user_cases if not _is_voided(e))
+        voided_count = len(user_cases) - active_count
+
+        target_mention = f"<@{target_id}>"
+        if guild:
+            member = guild.get_member(target_id)
+            if member:
+                target_mention = f"{member.mention} (`{member}`)"
+
+        tier_label = "High Admin / Owner" if can_high_mod else "Moderator"
+        allowed_actions = "**Warn, Mute, Kick, Ban**" if can_high_mod else "**Warn, Mute**"
+
+        if not user_cases:
+            logs_block = "*No modlog cases found for this user.*"
+        else:
+            lines: list[str] = []
+            for case_num, embed in user_cases[-12:]:
+                action = _extract_action(embed)
+                voided = _is_voided(embed)
+                reason = _get_field_value(embed, "Reason")
+                if reason == "N/A":
+                    reason = _get_field_value(embed, "Original Reason")
+                reason = reason.replace("\n", " ")
+                if len(reason) > 75:
+                    reason = reason[:72] + "..."
+                tag = "[VOIDED] " if voided else ""
+                lines.append(f"• {tag}**Case #{case_num}** (`{action}`) — {reason}")
+            logs_block = "\n".join(lines)
+
+        description = (
+            f"**Target:** {target_mention} (`{target_id}`)\n"
+            f"**Your Tier:** `{tier_label}` | **Allowed Actions:** {allowed_actions}\n"
+            f"**Modlogs:** `{active_count}` active | `{voided_count}` voided\n"
+            "----------------------------------------\n"
+            f"**Modlog History**\n{logs_block}"
+        )
+        embed = make_feedback_embed(
+            f"[JUNIPER] Moderation Panel • `{target_id}`",
+            description,
+            JUNIPER_RED,
+        )
+        embed.set_footer(text=f"Requested by {actor} • Modlogs from #{MODLOG_CHANNEL_ID}")
+        return embed
+
+    async def _build_modhelp_embed(self, user: discord.abc.User | None) -> discord.Embed:
+        _, is_ha = await self._get_access_tier(user)
+        role_label = "Owner / High Admin" if is_ha else "Moderator"
+
+        description = (
+            f"**Your Access:** `{role_label}`\n"
+            "**Storage & Cache Model:** Zero local cache files. Case numbers and user histories are "
+            f"scanned live from modlogs in <#{MODLOG_CHANNEL_ID}>, and allowed staff IDs are read "
+            f"live from thread <#{STAFF_THREAD_ID}> in forum <#{STAFF_FORUM_CHANNEL_ID}>.\n"
+            "**Command Prefixes:** Both `!` prefix commands and `/` slash commands work.\n"
+            "----------------------------------------\n"
+            "**User Moderation Panel**\n"
+            "• `!<@user>` or `!<user_id>` — Open the interactive panel showing all modlogs for that user "
+            "and action buttons (`Warn`, `Mute` for Moderators; `Warn`, `Mute`, `Kick`, `Ban` for High Admins/Owner).\n"
+            "----------------------------------------\n"
+            "**Moderation Actions**\n"
+            "• `!warn` / `/warn <member> [reason]` — Log a warning case.\n"
+            "• `!mute` / `/mute <member> [duration] [reason]` — Timeout a member (`10m`, `2h`, `7d`, `1w`; max `28d`).\n"
+            "• `!kick` / `/kick <member> [reason]` — Kick a member and log a case.\n"
+            "• `!ban` / `/ban <user> [delete_days] [reason]` — Ban a user (`0-7` days message purge) and log a case.\n"
+            "• `!softban` / `/softban <member> [delete_days] [reason]` — Ban then immediately unban to purge messages (`1-7` days).\n"
+            "----------------------------------------\n"
+            "**Case Lookup, Editing & Voiding**\n"
+            "• `!cases` / `/cases <user_id>` — Show active cases for a user (voided cases are excluded).\n"
+            "• `!editcase` / `/editcase <case_number> <reason>` — Update a case's reason in the modlog channel.\n"
+            "• `!delcase` / `/delcase <case_number> [reason]` — Turn the modlog embed red (`#991b1b`) and void it from active user history without deleting the audit log."
+        )
+
+        if is_ha:
+            description += (
+                "\n----------------------------------------\n"
+                "**Staff Access Commands (High Admin / Owner)**\n"
+                "• `!allowmod` / `/allowmod <user_or_id>` — Add a user ID under `Moderators:`.\n"
+                "• `!allowhighmod` (alias `!allowadmin`) / `/allowhighmod <user_or_id>` — Add a user ID under `High Admins:`.\n"
+                "• `!removemod` / `/removemod <user_or_id>` — Remove a user ID from both staff lists."
+            )
+
+        return make_feedback_embed("[JUNIPER] Moderation Guide", description, JUNIPER_RED)
+
+    async def _fetch_all_cases(
+        self, channel: discord.TextChannel
+    ) -> list[tuple[int, discord.Message, discord.Embed]]:
+        """Scan modlog channel history without storing state in a local cache file."""
+        cases: list[tuple[int, discord.Message, discord.Embed]] = []
+        async for message in channel.history(limit=None):
+            if self.bot.user and message.author.id != self.bot.user.id:
+                continue
+            for embed in message.embeds:
+                case_num = _extract_case_number(embed)
+                if case_num is not None:
+                    cases.append((case_num, message, embed))
+                    break
+        cases.sort(key=lambda item: item[0])
+        return cases
+
+    async def _get_next_case_number(self, channel: discord.TextChannel) -> int:
+        cases = await self._fetch_all_cases(channel)
+        if not cases:
+            return 1
+        return cases[-1][0] + 1
+
+    async def _find_case(
+        self, channel: discord.TextChannel, case_number: int
+    ) -> tuple[discord.Message, discord.Embed] | None:
+        async for message in channel.history(limit=None):
+            if self.bot.user and message.author.id != self.bot.user.id:
+                continue
+            for embed in message.embeds:
+                if _extract_case_number(embed) == case_number:
+                    return message, embed
+        return None
+
+    async def _create_modlog(
+        self,
+        *,
+        action: ActionType,
+        target: discord.abc.User,
+        moderator: discord.abc.User,
+        reason: str,
+        guild: discord.Guild | None = None,
+        duration_text: str | None = None,
+    ) -> tuple[int, discord.Message]:
+        channel = await self._resolve_modlog_channel()
+        case_number = await self._get_next_case_number(channel)
+        embed = _build_case_embed(
+            case_number=case_number,
+            action=action,
+            target=target,
+            moderator=moderator,
+            reason=reason,
+            guild=guild,
+            duration_text=duration_text,
+            voided=False,
+        )
+        msg = await channel.send(embed=embed)
+        return case_number, msg
+
+    async def _check_hierarchy(
+        self,
+        actor: discord.abc.User,
+        target: discord.Member,
+        guild: discord.Guild,
+    ) -> str | None:
+        if self.bot.user and target.id == self.bot.user.id:
+            return "You cannot moderate Juniper."
+        if target.id == OWNER_ID and actor.id != OWNER_ID:
+            return "You cannot moderate the bot owner."
+        if target.id == guild.owner_id:
+            return "You cannot moderate the server owner."
+
+        bot_id = self.bot.user.id if self.bot.user else None
+        bot_member = guild.me or (guild.get_member(bot_id) if bot_id else None)
+        if bot_member and target.top_role >= bot_member.top_role and bot_member.id != guild.owner_id:
+            return "My highest role is not high enough to moderate that member."
+
+        if isinstance(actor, discord.Member) and actor.id != guild.owner_id and actor.id != OWNER_ID:
+            if target.top_role >= actor.top_role:
+                return "You cannot moderate a member with an equal or higher role."
+
+        return None
+
+    async def _perform_warn(
+        self,
+        *,
+        guild: discord.Guild | None,
+        moderator: discord.abc.User,
+        target: discord.abc.User,
+        reason: str,
+    ) -> tuple[bool, str]:
+        case_num, _ = await self._create_modlog(
+            action="WARN",
+            target=target,
+            moderator=moderator,
+            reason=reason,
+            guild=guild,
+        )
+        return True, f"Warned **{target}** (`{target.id}`) — **Case #{case_num}** logged."
+
+    async def _perform_mute(
+        self,
+        *,
+        guild: discord.Guild,
+        moderator: discord.abc.User,
+        target: discord.Member,
+        duration_raw: str,
+        reason: str,
+    ) -> tuple[bool, str]:
+        err = await self._check_hierarchy(moderator, target, guild)
+        if err:
+            return False, err
+
+        try:
+            delta = _parse_duration(duration_raw)
+        except ValueError as exc:
+            return False, str(exc)
+
+        assert delta is not None
+        until = discord.utils.utcnow() + delta
+        await target.timeout(until, reason=f"[{moderator}] {reason}")
+
+        case_num, _ = await self._create_modlog(
+            action="MUTE",
+            target=target,
+            moderator=moderator,
+            reason=reason,
+            guild=guild,
+            duration_text=duration_raw.strip(),
+        )
+        return True, (
+            f"Muted **{target}** (`{target.id}`) for `{duration_raw.strip()}` — "
+            f"**Case #{case_num}** logged."
+        )
+
+    async def _perform_kick(
+        self,
+        *,
+        guild: discord.Guild,
+        moderator: discord.abc.User,
+        target: discord.Member,
+        reason: str,
+    ) -> tuple[bool, str]:
+        err = await self._check_hierarchy(moderator, target, guild)
+        if err:
+            return False, err
+
+        await target.kick(reason=f"[{moderator}] {reason}")
+        case_num, _ = await self._create_modlog(
+            action="KICK",
+            target=target,
+            moderator=moderator,
+            reason=reason,
+            guild=guild,
+        )
+        return True, f"Kicked **{target}** (`{target.id}`) — **Case #{case_num}** logged."
+
+    async def _perform_ban(
+        self,
+        *,
+        guild: discord.Guild,
+        moderator: discord.abc.User,
+        target: discord.abc.User,
+        delete_days: int,
+        reason: str,
+    ) -> tuple[bool, str]:
+        if isinstance(target, discord.Member):
+            err = await self._check_hierarchy(moderator, target, guild)
+            if err:
+                return False, err
+
+        delete_seconds = max(0, min(7, delete_days)) * 86400
+        await guild.ban(
+            target,
+            reason=f"[{moderator}] {reason}",
+            delete_message_seconds=delete_seconds,
+        )
+        case_num, _ = await self._create_modlog(
+            action="BAN",
+            target=target,
+            moderator=moderator,
+            reason=reason,
+            guild=guild,
+        )
+        return True, f"Banned **{target}** (`{target.id}`) — **Case #{case_num}** logged."
+
+    async def _perform_softban(
+        self,
+        *,
+        guild: discord.Guild,
+        moderator: discord.abc.User,
+        target: discord.Member,
+        delete_days: int,
+        reason: str,
+    ) -> tuple[bool, str]:
+        err = await self._check_hierarchy(moderator, target, guild)
+        if err:
+            return False, err
+
+        delete_seconds = max(1, min(7, delete_days)) * 86400
+        softban_reason = f"[SOFTBAN by {moderator}] {reason}"
+        await guild.ban(target, reason=softban_reason, delete_message_seconds=delete_seconds)
+        await guild.unban(target, reason=f"[SOFTBAN UNBAN by {moderator}] {reason}")
+
+        case_num, _ = await self._create_modlog(
+            action="SOFTBAN",
+            target=target,
+            moderator=moderator,
+            reason=reason,
+            guild=guild,
+            duration_text=f"Purged {max(1, min(7, delete_days))}d",
+        )
+        return True, (
+            f"Softbanned **{target}** (`{target.id}`) — "
+            f"**Case #{case_num}** logged."
+        )
+
+    async def _perform_history(self, user_id: int) -> discord.Embed:
+        channel = await self._resolve_modlog_channel()
+        all_cases = await self._fetch_all_cases(channel)
+
+        active_cases: list[tuple[int, discord.Embed]] = []
+        voided_count = 0
+
+        for case_num, _, embed in all_cases:
+            if _extract_target_id(embed) == user_id:
+                if _is_voided(embed):
+                    voided_count += 1
+                else:
+                    active_cases.append((case_num, embed))
+
+        if not active_cases:
+            desc = f"No active modlog cases found for user ID `{user_id}`."
+            if voided_count:
+                desc += f"\n*({voided_count} voided case(s) excluded)*"
+            return make_feedback_embed(
+                f"[MODLOG] History for `{user_id}`",
+                desc,
+                JUNIPER_RED,
+            )
+
+        lines: list[str] = []
+        for case_num, embed in active_cases[-15:]:
+            action = _extract_action(embed)
+            reason = _get_field_value(embed, "Reason").replace("\n", " ")
+            if len(reason) > 90:
+                reason = reason[:87] + "..."
+            lines.append(f"**Case #{case_num}** • `{action}` — {reason}")
+
+        summary = (
+            f"**Active Cases:** `{len(active_cases)}` | **Voided:** `{voided_count}`\n"
+            "----------------------------------------\n"
+            + "\n".join(lines)
+        )
+        return make_feedback_embed(
+            f"[MODLOG] History for `{user_id}`",
+            summary,
+            JUNIPER_RED,
+        )
+
+    async def _perform_edit_case(
+        self,
+        *,
+        case_number: int,
+        new_reason: str,
+        editor: discord.abc.User,
+    ) -> tuple[bool, str]:
+        channel = await self._resolve_modlog_channel()
+        found = await self._find_case(channel, case_number)
+        if not found:
+            return False, f"Case `#{case_number}` was not found in <#{MODLOG_CHANNEL_ID}>."
+
+        message, embed = found
+        updated = embed.copy()
+        _set_field_value(updated, "Reason", new_reason.strip())
+        _set_field_value(updated, "Last Edited By", f"{editor} (`{editor.id}`)")
+        updated.timestamp = discord.utils.utcnow()
+
+        await message.edit(embed=updated)
+        return True, f"Updated **Case #{case_number}** in <#{MODLOG_CHANNEL_ID}>."
+
+    async def _perform_delete_case(
+        self,
+        *,
+        case_number: int,
+        deleter: discord.abc.User,
+        void_reason: str | None = None,
+    ) -> tuple[bool, str]:
+        """Turn the modlog embed red and void it from user history rather than erasing the log."""
+        channel = await self._resolve_modlog_channel()
+        found = await self._find_case(channel, case_number)
+        if not found:
+            return False, f"Case `#{case_number}` was not found in <#{MODLOG_CHANNEL_ID}>."
+
+        message, embed = found
+        if _is_voided(embed):
+            if embed.color != ERROR_DARK:
+                updated = embed.copy()
+                updated.color = ERROR_DARK
+                await message.edit(embed=updated)
+            return False, f"Case `#{case_number}` is already **voided**."
+
+        action = _extract_action(embed)
+        target_id = _extract_target_id(embed)
+        target_display = _get_field_value(embed, "Target")
+        mod_display = _get_field_value(embed, "Moderator")
+        orig_reason = _get_field_value(embed, "Reason")
+        duration_val = _get_field_value(embed, "Duration")
+        server_val = _get_field_value(embed, "Server")
+
+        voided_embed = discord.Embed(
+            title=f"[VOIDED - CASE #{case_number}] | {action}",
+            color=ERROR_DARK,
+            timestamp=discord.utils.utcnow(),
+        )
+        voided_embed.add_field(
+            name="Target",
+            value=target_display if target_display != "N/A" else f"Unknown (`{target_id}`)",
+            inline=True,
+        )
+        voided_embed.add_field(
+            name="Moderator",
+            value=mod_display,
+            inline=True,
+        )
+        voided_embed.add_field(
+            name="Status",
+            value="`VOIDED`",
+            inline=True,
+        )
+        if duration_val != "N/A":
+            voided_embed.add_field(name="Duration", value=duration_val, inline=True)
+        if server_val != "N/A":
+            voided_embed.add_field(name="Server", value=server_val, inline=True)
+
+        voided_embed.add_field(name="Original Reason", value=orig_reason, inline=False)
+        voided_embed.add_field(
+            name="Voided By",
+            value=(
+                f"{deleter} (`{deleter.id}`)"
+                + (f"\n**Note:** {void_reason.strip()}" if void_reason and void_reason.strip() else "")
+            ),
+            inline=False,
+        )
+        if embed.thumbnail and embed.thumbnail.url:
+            voided_embed.set_thumbnail(url=embed.thumbnail.url)
+        voided_embed.set_footer(text=f"Juniper Modlogs • Case #{case_number} (Voided)")
+
+        await message.edit(embed=voided_embed)
+        return True, (
+            f"Voided **Case #{case_number}** (embed turned red and excluded from active history)."
+        )
+
+    # ------------------------------------------------------------------
+    # Dynamic !<@user> or !<user_id> User Panel Listener
+    # ------------------------------------------------------------------
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if not message.guild or message.author.bot or not isinstance(message.author, discord.Member):
+        if message.author.bot:
             return
-        if message.author.guild_permissions.moderate_members:
+        if not self.bot.user:
             return
 
-        cfg = self._cfg[message.guild.id]
-        now = discord.utils.utcnow().timestamp()
-
-        if cfg["antispam"]:
-            key = (message.guild.id, message.author.id)
-            dq = self._msg_hist[key]
-            dq.append(now)
-            win = int(cfg["spam_win"])
-            while dq and now - dq[0] > win:
-                dq.popleft()
-            if len(dq) >= int(cfg["spam_max"]):
-                dq.clear()
-                try:
-                    await message.author.timeout(discord.utils.utcnow() + datetime.timedelta(minutes=10), reason="AutoMod: Spam")
-                    await self._write_case(
-                        message.guild,
-                        "Auto-Mute",
-                        message.author,
-                        self.bot.user or "AutoMod",
-                        f"{cfg['spam_max']}+ messages in {win}s",
-                        C_WARN,
-                        duration="10m",
-                        extra=f"Channel: {message.channel.mention}",
-                    )
-                except discord.HTTPException:
-                    pass
-                return
-
-        if cfg["antimention"]:
-            total_mentions = len(message.mentions) + len(message.role_mentions)
-            if total_mentions >= int(cfg["mention_max"]):
-                try:
-                    await message.delete()
-                    await message.author.timeout(discord.utils.utcnow() + datetime.timedelta(minutes=15), reason="AutoMod: Mass mention")
-                    await self._write_case(
-                        message.guild,
-                        "Auto-Mute",
-                        message.author,
-                        self.bot.user or "AutoMod",
-                        f"{total_mentions} mentions in one message",
-                        C_ERR,
-                        duration="15m",
-                        extra=f"Channel: {message.channel.mention}",
-                    )
-                except discord.HTTPException:
-                    pass
-
-    @commands.Cog.listener()
-    async def on_member_join(self, member: discord.Member):
-        if member.bot:
+        prefix = self.bot.command_prefix
+        if not isinstance(prefix, str) or not message.content.startswith(prefix):
             return
-        guild = member.guild
-        cfg = self._cfg[guild.id]
-        now = discord.utils.utcnow().timestamp()
 
-        min_days = int(cfg["min_age_days"])
-        if min_days > 0:
-            age = (discord.utils.utcnow() - member.created_at).days
-            if age < min_days:
-                try:
-                    await member.kick(reason=f"AutoMod: Account age {age}d < {min_days}d")
-                    await self._write_case(guild, "Auto-Kick", member, self.bot.user or "AutoMod", f"Account age `{age}d` below `{min_days}d`", C_MAIN)
-                    return
-                except discord.HTTPException:
-                    pass
-
-        if cfg["antiraid"]:
-            dq = self._join_hist[guild.id]
-            dq.append(now)
-            win = int(cfg["raid_win"])
-            while dq and now - dq[0] > win:
-                dq.popleft()
-            if len(dq) >= int(cfg["raid_max"]):
-                dq.clear()
-                try:
-                    await member.kick(reason="AutoMod: Join raid spike")
-                    await self._write_case(guild, "Raid Kick", member, self.bot.user or "AutoMod", f"{cfg['raid_max']}+ joins in {win}s", C_ERR)
-                except discord.HTTPException:
-                    pass
-
-    async def _track_destructive(self, guild: discord.Guild, kind: str, label: str):
-        cfg = self._cfg[guild.id]
-        if not cfg["antinuke"]:
+        arg = message.content[len(prefix) :].strip()
+        if not arg:
             return
-        now = discord.utils.utcnow().timestamp()
-        actor: discord.Member | None = None
-        try:
-            async for entry in guild.audit_logs(limit=5):
-                if entry.user and entry.user.id != (self.bot.user.id if self.bot.user else 0):
-                    actor = guild.get_member(entry.user.id)
-                    break
-        except discord.Forbidden:
-            pass
 
-        aid = actor.id if actor else 0
-        key = (guild.id, aid)
-        dq = self._nuke_hist[key]
-        dq.append(now)
-        win = int(cfg["nuke_win"])
-        while dq and now - dq[0] > win:
-            dq.popleft()
+        # Only trigger the user panel when the argument is a mention or numeric ID
+        is_mention = arg.startswith("<@") and arg.endswith(">")
+        is_numeric_id = arg.isdigit()
+        if not (is_mention or is_numeric_id):
+            return
 
-        if len(dq) >= int(cfg["nuke_max"]) and actor and actor.id != guild.owner_id:
-            dq.clear()
-            if guild.me and actor.top_role < guild.me.top_role:
-                try:
-                    roles = [r for r in actor.roles if r != guild.default_role and not r.managed and r < guild.me.top_role]
-                    if roles:
-                        await actor.remove_roles(*roles, reason="Anti-Nuke: Role strip")
-                    await self._write_case(
-                        guild,
-                        "Anti-Nuke",
-                        actor,
-                        self.bot.user or "Anti-Nuke",
-                        f"{cfg['nuke_max']}+ {kind} ({label}) in {win}s",
-                        C_ERR,
-                    )
-                except discord.HTTPException:
-                    pass
+        target_id = _parse_user_id(arg)
+        if target_id is None:
+            return
 
-    @commands.Cog.listener()
-    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
-        await self._track_destructive(channel.guild, "channel deletes", f"#{channel.name}")
+        allowed, is_ha = await self._get_access_tier(message.author)
+        if not allowed:
+            await message.channel.send(
+                embed=make_feedback_embed(
+                    "[x] Access Denied",
+                    "You are not on the allowed moderation list.",
+                    ERROR_DARK,
+                )
+            )
+            return
 
-    @commands.Cog.listener()
-    async def on_guild_role_delete(self, role: discord.Role):
-        await self._track_destructive(role.guild, "role deletes", f"@{role.name}")
+        panel_embed = await self.build_user_panel_embed(
+            guild=message.guild,
+            actor=message.author,
+            target_id=target_id,
+            can_high_mod=is_ha,
+        )
+        view = UserModPanelView(
+            cog=self,
+            guild=message.guild,
+            requester_id=message.author.id,
+            target_id=target_id,
+            can_high_mod=is_ha,
+        )
+        await message.channel.send(embed=panel_embed, view=view)
+
+    # ------------------------------------------------------------------
+    # Help Commands (!modhelp & /modhelp)
+    # ------------------------------------------------------------------
+
+    @commands.command(name="modhelp", aliases=["mhelp", "modguide"])
+    async def modhelp_prefix(self, ctx: commands.Context):
+        if not await self._can_moderate(ctx.author):
+            await ctx.send(
+                embed=make_feedback_embed(
+                    "[x] Access Denied",
+                    "User is not on the allowed moderation list.",
+                    ERROR_DARK,
+                )
+            )
+            return
+        embed = await self._build_modhelp_embed(ctx.author)
+        await ctx.send(embed=embed)
+
+    @app_commands.command(name="modhelp", description="Show how Juniper moderation, modlogs, and staff lists work.")
+    async def modhelp_slash(self, interaction: discord.Interaction):
+        if not await self._can_moderate(interaction.user):
+            await interaction.response.send_message(
+                embed=make_feedback_embed(
+                    "[x] Access Denied",
+                    "User is not on the allowed moderation list.",
+                    ERROR_DARK,
+                ),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        embed = await self._build_modhelp_embed(interaction.user)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    # ------------------------------------------------------------------
+    # Staff List Commands (!allowmod, !allowhighmod / !allowadmin, !removemod)
+    # ------------------------------------------------------------------
+
+    @commands.command(name="allowmod")
+    async def allowmod_prefix(self, ctx: commands.Context, target: str):
+        if not await self._is_high_admin_or_owner(ctx.author):
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK))
+            return
+        uid = _parse_user_id(target)
+        if uid is None:
+            await ctx.send(embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER))
+            return
+        ok, msg = await self._add_moderator(uid)
+        await ctx.send(embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+
+    @commands.command(name="allowhighmod", aliases=["allowadmin"])
+    async def allowhighmod_prefix(self, ctx: commands.Context, target: str):
+        if not await self._is_high_admin_or_owner(ctx.author):
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK))
+            return
+        uid = _parse_user_id(target)
+        if uid is None:
+            await ctx.send(embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER))
+            return
+        ok, msg = await self._add_high_admin(uid)
+        await ctx.send(embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+
+    @commands.command(name="removemod")
+    async def removemod_prefix(self, ctx: commands.Context, target: str):
+        if not await self._is_high_admin_or_owner(ctx.author):
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK))
+            return
+        uid = _parse_user_id(target)
+        if uid is None:
+            await ctx.send(embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER))
+            return
+        ok, msg = await self._remove_staff(uid)
+        await ctx.send(embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+
+    @app_commands.command(name="allowmod", description="Add a user ID to the Moderators list.")
+    @app_commands.describe(user="User mention or Discord user ID")
+    async def allowmod_slash(self, interaction: discord.Interaction, user: str):
+        if not await self._is_high_admin_or_owner(interaction.user):
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        uid = _parse_user_id(user)
+        if uid is None:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self._add_moderator(uid)
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="allowhighmod", description="Add a user ID to the High Admins list.")
+    @app_commands.describe(user="User mention or Discord user ID")
+    async def allowhighmod_slash(self, interaction: discord.Interaction, user: str):
+        if not await self._is_high_admin_or_owner(interaction.user):
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        uid = _parse_user_id(user)
+        if uid is None:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self._add_high_admin(uid)
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="removemod", description="Remove a user ID from Moderators and High Admins.")
+    @app_commands.describe(user="User mention or Discord user ID")
+    async def removemod_slash(self, interaction: discord.Interaction, user: str):
+        if not await self._is_high_admin_or_owner(interaction.user):
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        uid = _parse_user_id(user)
+        if uid is None:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self._remove_staff(uid)
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            ephemeral=True,
+        )
+
+    # ------------------------------------------------------------------
+    # Prefix Commands (!warn, !mute, !kick, !ban, !softban, !cases, !editcase, !delcase)
+    # ------------------------------------------------------------------
+
+    @commands.command(name="warn")
+    async def warn_prefix(
+        self, ctx: commands.Context, member: discord.User, *, reason: str = "No reason provided"
+    ):
+        if not await self._can_moderate(ctx.author):
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK))
+            return
+        ok, msg = await self._perform_warn(guild=ctx.guild, moderator=ctx.author, target=member, reason=reason)
+        await ctx.send(embed=make_feedback_embed("[+] Warn Logged" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+
+    @commands.command(name="mute", aliases=["timeout"])
+    async def mute_prefix(
+        self,
+        ctx: commands.Context,
+        member: discord.Member,
+        duration: str = "10m",
+        *,
+        reason: str = "No reason provided",
+    ):
+        if ctx.guild is None:
+            await ctx.send(embed=make_feedback_embed("[!] Guild Required", "Run `/mute` or `!mute` inside a server.", WARN_AMBER))
+            return
+        if not await self._can_moderate(ctx.author):
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK))
+            return
+        ok, msg = await self._perform_mute(
+            guild=ctx.guild, moderator=ctx.author, target=member, duration_raw=duration, reason=reason
+        )
+        await ctx.send(embed=make_feedback_embed("[+] Member Muted" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK))
+
+    @commands.command(name="kick")
+    async def kick_prefix(
+        self, ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"
+    ):
+        if ctx.guild is None:
+            await ctx.send(embed=make_feedback_embed("[!] Guild Required", "Run `/kick` or `!kick` inside a server.", WARN_AMBER))
+            return
+        _, is_ha = await self._get_access_tier(ctx.author)
+        if not is_ha:
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can kick.", ERROR_DARK))
+            return
+        ok, msg = await self._perform_kick(guild=ctx.guild, moderator=ctx.author, target=member, reason=reason)
+        await ctx.send(embed=make_feedback_embed("[+] Member Kicked" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK))
+
+    @commands.command(name="ban")
+    async def ban_prefix(
+        self,
+        ctx: commands.Context,
+        user: discord.User,
+        delete_days: int = 0,
+        *,
+        reason: str = "No reason provided",
+    ):
+        if ctx.guild is None:
+            await ctx.send(embed=make_feedback_embed("[!] Guild Required", "Run `/ban` or `!ban` inside a server.", WARN_AMBER))
+            return
+        _, is_ha = await self._get_access_tier(ctx.author)
+        if not is_ha:
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can ban.", ERROR_DARK))
+            return
+        target: discord.abc.User = ctx.guild.get_member(user.id) or user
+        ok, msg = await self._perform_ban(
+            guild=ctx.guild, moderator=ctx.author, target=target, delete_days=delete_days, reason=reason
+        )
+        await ctx.send(embed=make_feedback_embed("[+] User Banned" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK))
+
+    @commands.command(name="softban")
+    async def softban_prefix(
+        self,
+        ctx: commands.Context,
+        member: discord.Member,
+        delete_days: int = 1,
+        *,
+        reason: str = "No reason provided",
+    ):
+        if ctx.guild is None:
+            await ctx.send(embed=make_feedback_embed("[!] Guild Required", "Run `/softban` or `!softban` inside a server.", WARN_AMBER))
+            return
+        _, is_ha = await self._get_access_tier(ctx.author)
+        if not is_ha:
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can softban.", ERROR_DARK))
+            return
+        ok, msg = await self._perform_softban(
+            guild=ctx.guild, moderator=ctx.author, target=member, delete_days=delete_days, reason=reason
+        )
+        await ctx.send(embed=make_feedback_embed("[+] Member Softbanned" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK))
+
+    @commands.command(name="cases", aliases=["modlogs", "history"])
+    async def history_prefix(self, ctx: commands.Context, user_id: int):
+        if not await self._can_moderate(ctx.author):
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK))
+            return
+        embed = await self._perform_history(user_id)
+        await ctx.send(embed=embed)
+
+    @commands.command(name="editcase")
+    async def editcase_prefix(self, ctx: commands.Context, case_number: int, *, new_reason: str):
+        if not await self._can_moderate(ctx.author):
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK))
+            return
+        ok, msg = await self._perform_edit_case(case_number=case_number, new_reason=new_reason, editor=ctx.author)
+        await ctx.send(embed=make_feedback_embed("[+] Case Edited" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+
+    @commands.command(name="delcase", aliases=["voidcase"])
+    async def delcase_prefix(
+        self, ctx: commands.Context, case_number: int, *, void_reason: str | None = None
+    ):
+        if not await self._can_moderate(ctx.author):
+            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK))
+            return
+        ok, msg = await self._perform_delete_case(
+            case_number=case_number, deleter=ctx.author, void_reason=void_reason
+        )
+        await ctx.send(embed=make_feedback_embed("[+] Case Voided" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+
+    # ------------------------------------------------------------------
+    # Slash Commands (/warn, /mute, /kick, /ban, /softban, /cases, /editcase, /delcase)
+    # ------------------------------------------------------------------
+
+    @app_commands.command(name="warn", description="Issue a warning and log a case.")
+    @app_commands.describe(member="User to warn", reason="Reason for the warning")
+    async def warn_slash(
+        self, interaction: discord.Interaction, member: discord.User, reason: str = "No reason provided"
+    ):
+        if not await self._can_moderate(interaction.user):
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self._perform_warn(guild=interaction.guild, moderator=interaction.user, target=member, reason=reason)
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] Warn Logged" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="mute", description="Timeout/mute a server member and log a case.")
+    @app_commands.describe(member="Member to mute", duration="Duration (e.g. 10m, 2h, 7d, 1w)", reason="Reason for the mute")
+    async def mute_slash(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member,
+        duration: str = "10m",
+        reason: str = "No reason provided",
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[!] Guild Required", "This command requires a server context.", WARN_AMBER),
+                ephemeral=True,
+            )
+            return
+        if not await self._can_moderate(interaction.user):
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self._perform_mute(
+            guild=interaction.guild, moderator=interaction.user, target=member, duration_raw=duration, reason=reason
+        )
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] Member Muted" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="kick", description="Kick a server member and log a case.")
+    @app_commands.describe(member="Member to kick", reason="Reason for the kick")
+    async def kick_slash(
+        self, interaction: discord.Interaction, member: discord.Member, reason: str = "No reason provided"
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[!] Guild Required", "This command requires a server context.", WARN_AMBER),
+                ephemeral=True,
+            )
+            return
+        _, is_ha = await self._get_access_tier(interaction.user)
+        if not is_ha:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can kick.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self._perform_kick(guild=interaction.guild, moderator=interaction.user, target=member, reason=reason)
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] Member Kicked" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="ban", description="Ban a user from the server and log a case.")
+    @app_commands.describe(user="User to ban", delete_days="Days of messages to delete (0-7)", reason="Reason for the ban")
+    async def ban_slash(
+        self,
+        interaction: discord.Interaction,
+        user: discord.User,
+        delete_days: int = 0,
+        reason: str = "No reason provided",
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[!] Guild Required", "This command requires a server context.", WARN_AMBER),
+                ephemeral=True,
+            )
+            return
+        _, is_ha = await self._get_access_tier(interaction.user)
+        if not is_ha:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can ban.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        target: discord.abc.User = interaction.guild.get_member(user.id) or user
+        ok, msg = await self._perform_ban(
+            guild=interaction.guild, moderator=interaction.user, target=target, delete_days=delete_days, reason=reason
+        )
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] User Banned" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="softban", description="Ban then immediately unban a member to purge recent messages.")
+    @app_commands.describe(member="Member to softban", delete_days="Days of messages to purge (1-7)", reason="Reason for the softban")
+    async def softban_slash(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member,
+        delete_days: int = 1,
+        reason: str = "No reason provided",
+    ):
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[!] Guild Required", "This command requires a server context.", WARN_AMBER),
+                ephemeral=True,
+            )
+            return
+        _, is_ha = await self._get_access_tier(interaction.user)
+        if not is_ha:
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can softban.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self._perform_softban(
+            guild=interaction.guild, moderator=interaction.user, target=member, delete_days=delete_days, reason=reason
+        )
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] Member Softbanned" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="cases", description="Lookup active modlog cases for a user ID.")
+    @app_commands.describe(user_id="Discord user ID to look up")
+    async def history_slash(self, interaction: discord.Interaction, user_id: str):
+        if not await self._can_moderate(interaction.user):
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        if not user_id.isdigit():
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[!] Invalid ID", "Provide a numeric Discord user ID.", WARN_AMBER),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        embed = await self._perform_history(int(user_id))
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @app_commands.command(name="editcase", description="Edit the reason on an existing modlog case.")
+    @app_commands.describe(case_number="Case number to edit", reason="Updated reason")
+    async def editcase_slash(self, interaction: discord.Interaction, case_number: int, reason: str):
+        if not await self._can_moderate(interaction.user):
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self._perform_edit_case(case_number=case_number, new_reason=reason, editor=interaction.user)
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] Case Edited" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="delcase", description="Void a modlog case (turns embed red and removes from active history).")
+    @app_commands.describe(case_number="Case number to void", reason="Optional note explaining why the case is voided")
+    async def delcase_slash(
+        self, interaction: discord.Interaction, case_number: int, reason: str | None = None
+    ):
+        if not await self._can_moderate(interaction.user):
+            await interaction.response.send_message(
+                embed=make_feedback_embed("[x] Access Denied", "User is not on the allowed moderation list.", ERROR_DARK),
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self._perform_delete_case(
+            case_number=case_number, deleter=interaction.user, void_reason=reason
+        )
+        await interaction.followup.send(
+            embed=make_feedback_embed("[+] Case Voided" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            ephemeral=True,
+        )
 
 
 async def setup(bot: commands.Bot):
