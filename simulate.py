@@ -50,27 +50,23 @@ class Simulate(commands.Cog):
         if self.watched_channel_id is None:
             return
 
-        # 1. Relay messages from the watched source channel into TARGET_CHANNEL_ID
+        # 1. Relay OTHER users' messages from the watched channel into TARGET_CHANNEL_ID
         if message.channel.id == self.watched_channel_id:
+            if message.author.id == OWNER_ID:
+                return
+
             target = await self._resolve_text_channel(TARGET_CHANNEL_ID)
             if target is None:
                 return
 
-            if message.author.id == OWNER_ID:
-                # Your own message: forward without your name or channel tag
-                relay_text = message.content or ""
-            else:
-                content = message.content or "*[attachment/embed]*"
-                speaker = message.author.display_name
-                channel_name = getattr(message.channel, "name", str(message.channel.id))
-                relay_text = f"{speaker} said {content} in {channel_name}"
+            content = message.content or "*[attachment/embed]*"
+            speaker = message.author.display_name
+            channel_name = getattr(message.channel, "name", str(message.channel.id))
+            relay_text = f"{speaker} said {content} in {channel_name}"
 
             if message.attachments:
                 urls = "\n".join(att.url for att in message.attachments)
-                relay_text = f"{relay_text}\n{urls}".strip()
-
-            if not relay_text:
-                return
+                relay_text = f"{relay_text}\n{urls}"
 
             if len(relay_text) > 2000:
                 relay_text = relay_text[:1997] + "..."
