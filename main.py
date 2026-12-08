@@ -11,7 +11,6 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 
 # Juniper Theme Colors
 JUNIPER_RED = discord.Color.from_rgb(224, 36, 36)
-SUCCESS_GREEN = discord.Color.from_rgb(46, 204, 113)
 WARN_AMBER = discord.Color.from_rgb(241, 196, 15)
 ERROR_DARK = discord.Color.from_rgb(153, 27, 27)
 
@@ -44,10 +43,20 @@ def _apply_default_contexts(command: app_commands.Command | app_commands.Group) 
             _apply_default_contexts(child)
 
 
+def _is_owner_id(user_id: int | None) -> bool:
+    return user_id == OWNER_ID
+
+
+async def _owner_only_predicate(ctx: commands.Context) -> bool:
+    return _is_owner_id(ctx.author.id if ctx.author else None)
+
+
 class ModularBot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.locked_modules: set[str] = set()
+        self.current_presence: discord.Status = discord.Status.online
+        self.current_activity: discord.BaseActivity | None = None
         self.tree.interaction_check = self._global_interaction_check
 
     async def setup_hook(self):
@@ -67,10 +76,10 @@ class ModularBot(commands.Bot):
 
     async def _global_interaction_check(self, interaction: discord.Interaction) -> bool:
         user_id = _get_interaction_user_id(interaction)
-        if user_id != OWNER_ID:
+        if not _is_owner_id(user_id):
             if not interaction.response.is_done():
                 await interaction.response.send_message(
-                    "⛔ **Juniper** is restricted to its owner.",
+                    "[x] Juniper is restricted to its owner.",
                     ephemeral=True,
                 )
             return False
@@ -82,7 +91,7 @@ bot = ModularBot()
 
 @bot.check
 async def global_owner_prefix_check(ctx: commands.Context) -> bool:
-    return ctx.author.id == OWNER_ID
+    return await _owner_only_predicate(ctx)
 
 
 def list_available_modules() -> list[str]:
@@ -132,19 +141,21 @@ def get_module_status(mod_name: str) -> str:
 
 def status_badge(status: str) -> str:
     return {
-        "enabled": "🟢 `Enabled`",
-        "locked": "🔒 `Locked`",
-        "disabled": "🔴 `Disabled`",
-    }.get(status, f"⚪ `{status}`")
+        "enabled": "[+] `Enabled`",
+        "locked": "[#] `Locked`",
+        "disabled": "[-] `Disabled`",
+    }.get(status, f"[?] `{status}`")
 
 
-def status_emoji(status: str) -> str:
-    return {"enabled": "🟢", "locked": "🔒", "disabled": "🔴"}.get(status, "⚪")
+def status_marker(status: str) -> str:
+    return {"enabled": "[+]", "locked": "[#]", "disabled": "[-]"}.get(status, "[?]")
 
 
-def make_feedback_embed(title: str, description: str, color: discord.Color = JUNIPER_RED) -> discord.Embed:
+def make_feedback_embed(
+    title: str, description: str, color: discord.Color = JUNIPER_RED
+) -> discord.Embed:
     embed = discord.Embed(title=title, description=description, color=color)
-    embed.set_footer(text="Juniper Module Manager")
+    embed.set_footer(text="Juniper Control System")
     return embed
 
 
@@ -157,7 +168,7 @@ def build_modules_embed() -> discord.Embed:
     disabled_count = statuses.count("disabled")
 
     embed = discord.Embed(
-        title="🌲 Juniper — Module Control Panel",
+        title="[JUNIPER] Module Control Panel",
         color=JUNIPER_RED,
     )
 
@@ -170,11 +181,11 @@ def build_modules_embed() -> discord.Embed:
         return embed
 
     embed.description = (
-        f"**Overview:** `{len(available)}` total • "
-        f"🟢 `{enabled_count}` active • "
-        f"🔒 `{locked_count}` locked • "
-        f"🔴 `{disabled_count}` off\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        f"**Overview:** `{len(available)}` total | "
+        f"[+] `{enabled_count}` active | "
+        f"[#] `{locked_count}` locked | "
+        f"[-] `{disabled_count}` off\n"
+        "----------------------------------------"
     )
 
     for mod_name in available:
@@ -183,12 +194,14 @@ def build_modules_embed() -> discord.Embed:
         cmd_text = " ".join(f"`{c}`" for c in cmds) if cmds else "*No commands registered*"
 
         embed.add_field(
-            name=f"{mod_name.replace('_', ' ').title()} (`{mod_name}.py`)",
+            name=f"{status_marker(status)} {mod_name.replace('_', ' ').title()} (`{mod_name}.py`)",
             value=f"**Status:** {status_badge(status)}\n**Commands:** {cmd_text}",
             inline=False,
         )
 
-    embed.set_footer(text="Tip: Use the menu below or !mod <name> <enable|disable|lock|unlock|reload>")
+    embed.set_footer(
+        text="Tip: Use the menu below or !mod <name> <enable|disable|lock|unlock|reload>"
+    )
     return embed
 
 
@@ -204,7 +217,7 @@ async def execute_module_action(mod_name: str, mode: str, state: bool) -> tuple[
                 await bot.load_extension(mod_name)
             bot._configure_all_app_commands()
             await bot.tree.sync()
-            return True, f"🔄 Module **`{mod_name}`** has been **reloaded** and `/` commands synced."
+            return True, f"[~] Module **`{mod_name}`** has been **reloaded** and `/` commands synced."
         except Exception as e:
             return False, f"Failed to reload **`{mod_name}`**:\n```py\n{e}\n```"
 
@@ -216,7 +229,7 @@ async def execute_module_action(mod_name: str, mode: str, state: bool) -> tuple[
                 await bot.load_extension(mod_name)
                 bot._configure_all_app_commands()
                 await bot.tree.sync()
-                return True, f"🟢 Module **`{mod_name}`** is now **enabled** (`/` commands synced)."
+                return True, f"[+] Module **`{mod_name}`** is now **enabled** (`/` commands synced)."
             except Exception as e:
                 return False, f"Failed to enable **`{mod_name}`**:\n```py\n{e}\n```"
         else:
@@ -226,21 +239,21 @@ async def execute_module_action(mod_name: str, mode: str, state: bool) -> tuple[
                 await bot.unload_extension(mod_name)
                 bot.locked_modules.discard(mod_name)
                 await bot.tree.sync()
-                return True, f"🔴 Module **`{mod_name}`** is now **disabled** (`/` commands synced)."
+                return True, f"[-] Module **`{mod_name}`** is now **disabled** (`/` commands synced)."
             except Exception as e:
                 return False, f"Failed to disable **`{mod_name}`**:\n```py\n{e}\n```"
 
     if mode == "lock":
         if state:
             if mod_name in bot.locked_modules:
-                return False, f"Module **`{mod_name}`** is already **locked** to <@{OWNER_ID}>."
+                return False, f"Module **`{mod_name}`** is already **locked** to `{OWNER_ID}`."
             bot.locked_modules.add(mod_name)
-            return True, f"🔒 Module **`{mod_name}`** is now **locked** to <@{OWNER_ID}>."
+            return True, f"[#] Module **`{mod_name}`** is now **locked** to `{OWNER_ID}`."
         else:
             if mod_name not in bot.locked_modules:
                 return False, f"Module **`{mod_name}`** is already **unlocked**."
             bot.locked_modules.discard(mod_name)
-            return True, f"🔓 Module **`{mod_name}`** is now **unlocked**."
+            return True, f"[+] Module **`{mod_name}`** is now **unlocked**."
 
     return False, "Unknown action."
 
@@ -253,10 +266,9 @@ class ModuleSelect(discord.ui.Select):
             status = get_module_status(mod)
             options.append(
                 discord.SelectOption(
-                    label=mod,
+                    label=f"{status_marker(status)} {mod}",
                     value=mod,
                     description=f"Status: {status.capitalize()}",
-                    emoji=status_emoji(status),
                     default=(mod == selected),
                 )
             )
@@ -269,6 +281,11 @@ class ModuleSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
+        if not _is_owner_id(_get_interaction_user_id(interaction)):
+            await interaction.response.send_message(
+                "[x] Juniper is restricted to its owner.", ephemeral=True
+            )
+            return
         view: ModuleControlView = self.view  # type: ignore
         view.selected_module = self.values[0]
         view.refresh_components()
@@ -280,6 +297,14 @@ class ModuleControlView(discord.ui.View):
         super().__init__(timeout=180)
         self.selected_module = selected_module
         self.refresh_components()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not _is_owner_id(_get_interaction_user_id(interaction)):
+            await interaction.response.send_message(
+                "[x] Juniper is restricted to its owner.", ephemeral=True
+            )
+            return False
+        return True
 
     def refresh_components(self):
         self.clear_items()
@@ -297,18 +322,16 @@ class ModuleControlView(discord.ui.View):
         is_locked = status == "locked"
 
         toggle_btn = discord.ui.Button(
-            label="Disable" if is_loaded else "Enable",
+            label="[-] Disable" if is_loaded else "[+] Enable",
             style=discord.ButtonStyle.danger if is_loaded else discord.ButtonStyle.success,
-            emoji="🔴" if is_loaded else "🟢",
             row=1,
         )
         toggle_btn.callback = self._on_toggle
         self.add_item(toggle_btn)
 
         lock_btn = discord.ui.Button(
-            label="Unlock" if is_locked else "Lock",
+            label="[+] Unlock" if is_locked else "[#] Lock",
             style=discord.ButtonStyle.secondary,
-            emoji="🔓" if is_locked else "🔒",
             disabled=not is_loaded,
             row=1,
         )
@@ -316,9 +339,8 @@ class ModuleControlView(discord.ui.View):
         self.add_item(lock_btn)
 
         reload_btn = discord.ui.Button(
-            label="Reload",
+            label="[~] Reload",
             style=discord.ButtonStyle.primary,
-            emoji="🔄",
             row=1,
         )
         reload_btn.callback = self._on_reload
@@ -333,7 +355,7 @@ class ModuleControlView(discord.ui.View):
         await interaction.edit_original_response(embed=build_modules_embed(), view=self)
         await interaction.followup.send(
             embed=make_feedback_embed(
-                "Module Updated" if ok else "Action Failed",
+                "[+] Module Updated" if ok else "[!] Action Failed",
                 msg,
                 JUNIPER_RED if ok else ERROR_DARK,
             ),
@@ -369,12 +391,180 @@ def parse_action(action: str) -> tuple[str, bool] | None:
 
 @bot.event
 async def on_ready():
-    print(f"🌲 Juniper is online as {bot.user} (ID: {bot.user.id})")
+    print(f"[READY] Juniper is online as {bot.user} (ID: {bot.user.id})")
+
+
+@bot.command(name="status")
+@commands.check(_owner_only_predicate)
+async def status_command(
+    ctx: commands.Context, mode: str | None = None, *, text: str | None = None
+):
+    """Customize Juniper's presence state or activity text (owner only)."""
+    presence_map = {
+        "online": (discord.Status.online, "[+] Online"),
+        "idle": (discord.Status.idle, "[~] Idle"),
+        "dnd": (discord.Status.dnd, "[#] Do Not Disturb"),
+        "invisible": (discord.Status.invisible, "[-] Invisible"),
+        "offline": (discord.Status.invisible, "[-] Invisible"),
+    }
+
+    activity_map = {
+        "playing": (discord.ActivityType.playing, "Playing"),
+        "play": (discord.ActivityType.playing, "Playing"),
+        "watching": (discord.ActivityType.watching, "Watching"),
+        "watch": (discord.ActivityType.watching, "Watching"),
+        "listening": (discord.ActivityType.listening, "Listening to"),
+        "listen": (discord.ActivityType.listening, "Listening to"),
+        "competing": (discord.ActivityType.competing, "Competing in"),
+        "compete": (discord.ActivityType.competing, "Competing in"),
+    }
+
+    if mode is None:
+        current_act = (
+            f"`{bot.current_activity.name}`"
+            if bot.current_activity and getattr(bot.current_activity, "name", None)
+            else "*None*"
+        )
+        embed = make_feedback_embed(
+            "[JUNIPER] Status Configuration",
+            (
+                f"**Current Presence:** `{bot.current_presence.name}`\n"
+                f"**Current Activity:** {current_act}\n\n"
+                "**Usage Examples:**\n"
+                "- `!status playing with modules`\n"
+                "- `!status watching over the server`\n"
+                "- `!status listening to commands`\n"
+                "- `!status competing in a tournament`\n"
+                "- `!status streaming <twitch_url> <text>`\n"
+                "- `!status <online|idle|dnd|invisible>`\n"
+                "- `!status clear`"
+            ),
+            JUNIPER_RED,
+        )
+        await ctx.send(embed=embed)
+        return
+
+    key = mode.strip().lower()
+
+    if key in {"clear", "reset", "none"}:
+        bot.current_activity = None
+        await bot.change_presence(status=bot.current_presence, activity=None)
+        await ctx.send(
+            embed=make_feedback_embed(
+                "[~] Status Cleared",
+                "Activity status has been cleared.",
+                JUNIPER_RED,
+            )
+        )
+        return
+
+    if key in presence_map:
+        new_status, label = presence_map[key]
+        bot.current_presence = new_status
+        await bot.change_presence(status=bot.current_presence, activity=bot.current_activity)
+        await ctx.send(
+            embed=make_feedback_embed(
+                "[+] Presence Updated",
+                f"Juniper's presence is now set to **{label}**.",
+                JUNIPER_RED,
+            )
+        )
+        return
+
+    if key in {"streaming", "stream"}:
+        if not text:
+            await ctx.send(
+                embed=make_feedback_embed(
+                    "[!] Invalid Syntax",
+                    "Usage: `!status streaming <twitch_url> <title>`\nExample: `!status streaming https://twitch.tv/discord Live Coding`",
+                    WARN_AMBER,
+                )
+            )
+            return
+        parts = text.split(" ", 1)
+        if len(parts) < 2 or not parts[0].startswith(
+            (
+                "https://twitch.tv/",
+                "https://www.twitch.tv/",
+                "https://youtube.com/",
+                "https://www.youtube.com/",
+            )
+        ):
+            await ctx.send(
+                embed=make_feedback_embed(
+                    "[!] Invalid Stream URL",
+                    "Streaming status requires a valid Twitch or YouTube URL followed by the stream title.\nExample: `!status streaming https://twitch.tv/discord Juniper Live`",
+                    WARN_AMBER,
+                )
+            )
+            return
+        stream_url, stream_name = parts[0], parts[1]
+        bot.current_activity = discord.Streaming(name=stream_name, url=stream_url)
+        await bot.change_presence(status=bot.current_presence, activity=bot.current_activity)
+        await ctx.send(
+            embed=make_feedback_embed(
+                "[+] Status Updated",
+                f"**Streaming:** `{stream_name}`",
+                JUNIPER_RED,
+            )
+        )
+        return
+
+    if key in activity_map:
+        if not text:
+            await ctx.send(
+                embed=make_feedback_embed(
+                    "[!] Missing Status Text",
+                    f"Provide text after `{key}`.\nExample: `!status {key} Juniper v2`",
+                    WARN_AMBER,
+                )
+            )
+            return
+        act_type, label = activity_map[key]
+        bot.current_activity = discord.Activity(type=act_type, name=text)
+        await bot.change_presence(status=bot.current_presence, activity=bot.current_activity)
+        await ctx.send(
+            embed=make_feedback_embed(
+                "[+] Status Updated",
+                f"**{label}** `{text}`",
+                JUNIPER_RED,
+            )
+        )
+        return
+
+    # Fallback: treat the entire input as a "Playing <text>" status
+    full_text = f"{mode} {text}".strip() if text else mode.strip()
+    bot.current_activity = discord.Activity(type=discord.ActivityType.playing, name=full_text)
+    await bot.change_presence(status=bot.current_presence, activity=bot.current_activity)
+    await ctx.send(
+        embed=make_feedback_embed(
+            "[+] Status Updated",
+            f"**Playing** `{full_text}`",
+            JUNIPER_RED,
+        )
+    )
+
+
+@status_command.error
+async def status_command_error(ctx: commands.Context, error):
+    if isinstance(error, commands.CheckFailure):
+        await ctx.send(
+            embed=make_feedback_embed(
+                "[x] Access Denied",
+                f"This command is restricted to `{OWNER_ID}`.",
+                ERROR_DARK,
+            )
+        )
+        return
+    raise error
 
 
 @bot.command(name="mod")
-async def mod_command(ctx: commands.Context, name: str | None = None, action: str | None = None):
-    """View modules embed, enable/disable, lock/unlock, or reload a module."""
+@commands.check(_owner_only_predicate)
+async def mod_command(
+    ctx: commands.Context, name: str | None = None, action: str | None = None
+):
+    """View modules embed, enable/disable, lock/unlock, or reload a module (owner only)."""
     if name is None and action is None:
         available = list_available_modules()
         view = ModuleControlView() if available else None
@@ -384,7 +574,7 @@ async def mod_command(ctx: commands.Context, name: str | None = None, action: st
     if name is None or action is None:
         await ctx.send(
             embed=make_feedback_embed(
-                "Invalid Syntax",
+                "[!] Invalid Syntax",
                 "Use `!mod` to open the control panel, or:\n`!mod <name> <enable|disable|lock|unlock|reload>`",
                 WARN_AMBER,
             )
@@ -398,7 +588,7 @@ async def mod_command(ctx: commands.Context, name: str | None = None, action: st
         avail_list = ", ".join(f"`{m}`" for m in available) or "*None*"
         await ctx.send(
             embed=make_feedback_embed(
-                "Module Not Found",
+                "[x] Module Not Found",
                 f"Could not find **`{mod_name}`** in the root directory.\n**Available:** {avail_list}",
                 ERROR_DARK,
             )
@@ -409,7 +599,7 @@ async def mod_command(ctx: commands.Context, name: str | None = None, action: st
     if parsed is None:
         await ctx.send(
             embed=make_feedback_embed(
-                "Invalid Action",
+                "[!] Invalid Action",
                 f"`{action}` is not a valid action.\n**Valid actions:** `enable` (`true`), `disable` (`false`), `lock`, `unlock`, `reload`",
                 WARN_AMBER,
             )
@@ -420,7 +610,7 @@ async def mod_command(ctx: commands.Context, name: str | None = None, action: st
     ok, message = await execute_module_action(mod_name, mode, state)
     await ctx.send(
         embed=make_feedback_embed(
-            "Juniper — Module Updated" if ok else "Juniper — Notice",
+            "[+] Juniper - Module Updated" if ok else "[!] Juniper - Notice",
             message,
             JUNIPER_RED if ok else WARN_AMBER,
         )
@@ -430,11 +620,18 @@ async def mod_command(ctx: commands.Context, name: str | None = None, action: st
 @mod_command.error
 async def mod_command_error(ctx: commands.Context, error):
     if isinstance(error, commands.CheckFailure):
+        await ctx.send(
+            embed=make_feedback_embed(
+                "[x] Access Denied",
+                f"This command is restricted to `{OWNER_ID}`.",
+                ERROR_DARK,
+            )
+        )
         return
     if isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
         await ctx.send(
             embed=make_feedback_embed(
-                "Invalid Syntax",
+                "[!] Invalid Syntax",
                 "Usage: `!mod` or `!mod <name> <true|false|lock|unlock|reload>`",
                 WARN_AMBER,
             )
