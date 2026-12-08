@@ -150,6 +150,7 @@ class EditDraftModal(discord.ui.Modal, title="Edit Modmail Message"):
             return
         self.session.draft_text = self.draft_input.value.strip()
         self.session.stage = "CONFIRM"
+        self.session.refresh_components()
         await interaction.response.edit_message(
             embed=self.session.build_confirm_embed(),
             view=self.session,
@@ -179,7 +180,11 @@ class CategorySelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         if interaction.user.id != self.session.user_id:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Not Your Panel", "Open your own DM with Juniper to start modmail.", ERROR_DARK),
+                embed=make_feedback_embed(
+                    "[x] Not Your Panel",
+                    "Open your own DM with Juniper to start modmail.",
+                    ERROR_DARK,
+                ),
                 ephemeral=True,
             )
             return
@@ -205,11 +210,23 @@ class ModmailSessionView(discord.ui.View):
         super().__init__(timeout=600)
         self.cog = cog
         self.user_id = user_id
+        self.message: discord.Message | None = None
         self.category: CategoryType | None = None
         self.stage: Literal["SELECT", "AWAITING_MESSAGE", "CONFIRM", "SUBMITTED"] = "SELECT"
         self.draft_text: str = ""
         self.draft_attachments: list[str] = []
         self.refresh_components()
+
+    async def on_timeout(self):
+        for item in self.children:
+            item.disabled = True  # type: ignore[attr-defined]
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+        if self.cog.active_sessions.get(self.user_id) is self:
+            self.cog.active_sessions.pop(self.user_id, None)
 
     def refresh_components(self):
         self.clear_items()
@@ -272,7 +289,11 @@ class ModmailSessionView(discord.ui.View):
     async def _on_confirm(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Not Your Panel", "This panel belongs to another user.", ERROR_DARK),
+                embed=make_feedback_embed(
+                    "[x] Not Your Panel",
+                    "This panel belongs to another user.",
+                    ERROR_DARK,
+                ),
                 ephemeral=True,
             )
             return
@@ -290,6 +311,7 @@ class ModmailSessionView(discord.ui.View):
         if sent_ok:
             self.stage = "SUBMITTED"
             self.refresh_components()
+            self.cog.active_sessions.pop(self.user_id, None)
             done_embed = make_feedback_embed(
                 "[+] Modmail Sent",
                 f"Your **{self.category or 'Other'}** modmail has been delivered to staff for review.",
@@ -308,7 +330,11 @@ class ModmailSessionView(discord.ui.View):
     async def _on_edit_modal(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Not Your Panel", "This panel belongs to another user.", ERROR_DARK),
+                embed=make_feedback_embed(
+                    "[x] Not Your Panel",
+                    "This panel belongs to another user.",
+                    ERROR_DARK,
+                ),
                 ephemeral=True,
             )
             return
@@ -320,7 +346,11 @@ class ModmailSessionView(discord.ui.View):
     async def _on_cancel(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Not Your Panel", "This panel belongs to another user.", ERROR_DARK),
+                embed=make_feedback_embed(
+                    "[x] Not Your Panel",
+                    "This panel belongs to another user.",
+                    ERROR_DARK,
+                ),
                 ephemeral=True,
             )
             return
@@ -349,6 +379,11 @@ class Modmail(commands.Cog):
             raise RuntimeError(
                 f"Thread `{MAILBAN_THREAD_ID}` is not inside forum `{MAILBAN_FORUM_CHANNEL_ID}`."
             )
+        if thread.archived:
+            try:
+                await thread.edit(archived=False)
+            except discord.HTTPException:
+                pass
         return thread
 
     async def _get_mailban_state(self) -> tuple[discord.Thread, discord.Message | None, list[int]]:
@@ -496,29 +531,32 @@ class Modmail(commands.Cog):
 
         session = self.active_sessions.get(message.author.id)
 
-        if session is not None and session.stage == "CONFIRM":
-            session.draft_text = message.content.strip()
-            session.draft_attachments = [att.url for att in message.attachments]
-            await message.channel.send(
-                embed=session.build_confirm_embed(),
-                view=session,
-            )
-            return
-
         if session is not None and session.stage == "AWAITING_MESSAGE":
             session.draft_text = message.content.strip()
             session.draft_attachments = [att.url for att in message.attachments]
             session.stage = "CONFIRM"
             session.refresh_components()
-            await message.channel.send(
+            confirm_msg = await message.channel.send(
                 embed=session.build_confirm_embed(),
                 view=session,
+            )
+            session.message = confirm_msg
+            return
+
+        if session is not None and session.stage == "CONFIRM":
+            await message.channel.send(
+                embed=make_feedback_embed(
+                    "[!] Draft Already Pending",
+                    "Use **Confirm & Send** or **Edit Message** on your preview panel above, or **Cancel** to start over.",
+                    WARN_AMBER,
+                )
             )
             return
 
         new_session = ModmailSessionView(cog=self, user_id=message.author.id)
         self.active_sessions[message.author.id] = new_session
-        await message.channel.send(embed=_build_welcome_embed(), view=new_session)
+        panel_msg = await message.channel.send(embed=_build_welcome_embed(), view=new_session)
+        new_session.message = panel_msg
 
     @commands.command(name="mailban")
     async def mailban_prefix(self, ctx: commands.Context, target: str):
