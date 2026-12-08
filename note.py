@@ -127,9 +127,9 @@ class Note(commands.Cog):
         case_number: int,
         content: str | None = None,
     ):
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=False)
         result = await self._handle_note(action.value, case_number, content)
-        await interaction.followup.send(result, ephemeral=True)
+        await interaction.followup.send(result, ephemeral=False)
 
 
 async def setup(bot: commands.Bot):
