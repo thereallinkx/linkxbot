@@ -9,6 +9,12 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RESERVED_FILES = {"main", "requirements"}
 TOKEN = os.getenv("DISCORD_TOKEN")
 
+# Juniper Theme Colors
+JUNIPER_RED = discord.Color.from_rgb(224, 36, 36)
+SUCCESS_GREEN = discord.Color.from_rgb(46, 204, 113)
+WARN_AMBER = discord.Color.from_rgb(241, 196, 15)
+ERROR_DARK = discord.Color.from_rgb(153, 27, 27)
+
 USER_INSTALLS = app_commands.AppInstallationType(guild=True, user=True)
 ALL_CONTEXTS = app_commands.AppCommandContext(
     guild=True,
@@ -64,7 +70,7 @@ class ModularBot(commands.Bot):
         if user_id != OWNER_ID:
             if not interaction.response.is_done():
                 await interaction.response.send_message(
-                    "This bot is restricted to its owner.",
+                    "⛔ **Juniper** is restricted to its owner.",
                     ephemeral=True,
                 )
             return False
@@ -124,28 +130,226 @@ def get_module_status(mod_name: str) -> str:
     return "enabled"
 
 
+def status_badge(status: str) -> str:
+    return {
+        "enabled": "🟢 `Enabled`",
+        "locked": "🔒 `Locked`",
+        "disabled": "🔴 `Disabled`",
+    }.get(status, f"⚪ `{status}`")
+
+
+def status_emoji(status: str) -> str:
+    return {"enabled": "🟢", "locked": "🔒", "disabled": "🔴"}.get(status, "⚪")
+
+
+def make_feedback_embed(title: str, description: str, color: discord.Color = JUNIPER_RED) -> discord.Embed:
+    embed = discord.Embed(title=title, description=description, color=color)
+    embed.set_footer(text="Juniper Module Manager")
+    return embed
+
+
 def build_modules_embed() -> discord.Embed:
-    embed = discord.Embed(
-        title="Modules Overview",
-        color=discord.Color.blurple(),
-    )
     available = list_available_modules()
+    statuses = [get_module_status(m) for m in available]
+
+    enabled_count = statuses.count("enabled")
+    locked_count = statuses.count("locked")
+    disabled_count = statuses.count("disabled")
+
+    embed = discord.Embed(
+        title="🌲 Juniper — Module Control Panel",
+        color=JUNIPER_RED,
+    )
+
+    if bot.user and bot.user.display_avatar:
+        embed.set_thumbnail(url=bot.user.display_avatar.url)
 
     if not available:
-        embed.description = "No modules found in root directory."
+        embed.description = "*No modules found in the root directory.*"
+        embed.set_footer(text="Drop a .py cog file into the root folder to get started.")
         return embed
+
+    embed.description = (
+        f"**Overview:** `{len(available)}` total • "
+        f"🟢 `{enabled_count}` active • "
+        f"🔒 `{locked_count}` locked • "
+        f"🔴 `{disabled_count}` off\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    )
 
     for mod_name in available:
         status = get_module_status(mod_name)
         cmds = get_module_commands(mod_name)
-        cmd_text = ", ".join(f"`{c}`" for c in cmds) if cmds else "*No commands registered*"
+        cmd_text = " ".join(f"`{c}`" for c in cmds) if cmds else "*No commands registered*"
+
         embed.add_field(
-            name=f"{mod_name} — `{status}`",
-            value=f"Commands: {cmd_text}",
+            name=f"{mod_name.replace('_', ' ').title()} (`{mod_name}.py`)",
+            value=f"**Status:** {status_badge(status)}\n**Commands:** {cmd_text}",
             inline=False,
         )
 
+    embed.set_footer(text="Tip: Use the menu below or !mod <name> <enable|disable|lock|unlock|reload>")
     return embed
+
+
+async def execute_module_action(mod_name: str, mode: str, state: bool) -> tuple[bool, str]:
+    """Shared handler for both prefix commands and interactive UI buttons."""
+    is_loaded = mod_name in bot.extensions
+
+    if mode == "reload":
+        try:
+            if is_loaded:
+                await bot.reload_extension(mod_name)
+            else:
+                await bot.load_extension(mod_name)
+            bot._configure_all_app_commands()
+            await bot.tree.sync()
+            return True, f"🔄 Module **`{mod_name}`** has been **reloaded** and `/` commands synced."
+        except Exception as e:
+            return False, f"Failed to reload **`{mod_name}`**:\n```py\n{e}\n```"
+
+    if mode == "enable":
+        if state:
+            if is_loaded:
+                return False, f"Module **`{mod_name}`** is already **enabled**."
+            try:
+                await bot.load_extension(mod_name)
+                bot._configure_all_app_commands()
+                await bot.tree.sync()
+                return True, f"🟢 Module **`{mod_name}`** is now **enabled** (`/` commands synced)."
+            except Exception as e:
+                return False, f"Failed to enable **`{mod_name}`**:\n```py\n{e}\n```"
+        else:
+            if not is_loaded:
+                return False, f"Module **`{mod_name}`** is already **disabled**."
+            try:
+                await bot.unload_extension(mod_name)
+                bot.locked_modules.discard(mod_name)
+                await bot.tree.sync()
+                return True, f"🔴 Module **`{mod_name}`** is now **disabled** (`/` commands synced)."
+            except Exception as e:
+                return False, f"Failed to disable **`{mod_name}`**:\n```py\n{e}\n```"
+
+    if mode == "lock":
+        if state:
+            if mod_name in bot.locked_modules:
+                return False, f"Module **`{mod_name}`** is already **locked** to <@{OWNER_ID}>."
+            bot.locked_modules.add(mod_name)
+            return True, f"🔒 Module **`{mod_name}`** is now **locked** to <@{OWNER_ID}>."
+        else:
+            if mod_name not in bot.locked_modules:
+                return False, f"Module **`{mod_name}`** is already **unlocked**."
+            bot.locked_modules.discard(mod_name)
+            return True, f"🔓 Module **`{mod_name}`** is now **unlocked**."
+
+    return False, "Unknown action."
+
+
+class ModuleSelect(discord.ui.Select):
+    def __init__(self, selected: str | None = None):
+        modules = list_available_modules()
+        options = []
+        for mod in modules[:25]:
+            status = get_module_status(mod)
+            options.append(
+                discord.SelectOption(
+                    label=mod,
+                    value=mod,
+                    description=f"Status: {status.capitalize()}",
+                    emoji=status_emoji(status),
+                    default=(mod == selected),
+                )
+            )
+        super().__init__(
+            placeholder="Select a module to manage...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        view: ModuleControlView = self.view  # type: ignore
+        view.selected_module = self.values[0]
+        view.refresh_components()
+        await interaction.response.edit_message(embed=build_modules_embed(), view=view)
+
+
+class ModuleControlView(discord.ui.View):
+    def __init__(self, selected_module: str | None = None):
+        super().__init__(timeout=180)
+        self.selected_module = selected_module
+        self.refresh_components()
+
+    def refresh_components(self):
+        self.clear_items()
+        available = list_available_modules()
+        if not available:
+            return
+
+        if self.selected_module not in available:
+            self.selected_module = available[0]
+
+        self.add_item(ModuleSelect(selected=self.selected_module))
+
+        status = get_module_status(self.selected_module)
+        is_loaded = status != "disabled"
+        is_locked = status == "locked"
+
+        toggle_btn = discord.ui.Button(
+            label="Disable" if is_loaded else "Enable",
+            style=discord.ButtonStyle.danger if is_loaded else discord.ButtonStyle.success,
+            emoji="🔴" if is_loaded else "🟢",
+            row=1,
+        )
+        toggle_btn.callback = self._on_toggle
+        self.add_item(toggle_btn)
+
+        lock_btn = discord.ui.Button(
+            label="Unlock" if is_locked else "Lock",
+            style=discord.ButtonStyle.secondary,
+            emoji="🔓" if is_locked else "🔒",
+            disabled=not is_loaded,
+            row=1,
+        )
+        lock_btn.callback = self._on_lock
+        self.add_item(lock_btn)
+
+        reload_btn = discord.ui.Button(
+            label="Reload",
+            style=discord.ButtonStyle.primary,
+            emoji="🔄",
+            row=1,
+        )
+        reload_btn.callback = self._on_reload
+        self.add_item(reload_btn)
+
+    async def _run_ui_action(self, interaction: discord.Interaction, mode: str, state: bool):
+        if not self.selected_module:
+            return
+        await interaction.response.defer()
+        ok, msg = await execute_module_action(self.selected_module, mode, state)
+        self.refresh_components()
+        await interaction.edit_original_response(embed=build_modules_embed(), view=self)
+        await interaction.followup.send(
+            embed=make_feedback_embed(
+                "Module Updated" if ok else "Action Failed",
+                msg,
+                JUNIPER_RED if ok else ERROR_DARK,
+            ),
+            ephemeral=True,
+        )
+
+    async def _on_toggle(self, interaction: discord.Interaction):
+        is_loaded = get_module_status(self.selected_module) != "disabled"
+        await self._run_ui_action(interaction, "enable", not is_loaded)
+
+    async def _on_lock(self, interaction: discord.Interaction):
+        is_locked = get_module_status(self.selected_module) == "locked"
+        await self._run_ui_action(interaction, "lock", not is_locked)
+
+    async def _on_reload(self, interaction: discord.Interaction):
+        await self._run_ui_action(interaction, "reload", True)
 
 
 def parse_action(action: str) -> tuple[str, bool] | None:
@@ -158,77 +362,69 @@ def parse_action(action: str) -> tuple[str, bool] | None:
         return ("lock", True)
     if val == "unlock":
         return ("lock", False)
+    if val in {"reload", "refresh", "r"}:
+        return ("reload", True)
     return None
 
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    print(f"🌲 Juniper is online as {bot.user} (ID: {bot.user.id})")
 
 
 @bot.command(name="mod")
 async def mod_command(ctx: commands.Context, name: str | None = None, action: str | None = None):
-    """View modules embed, enable/disable, or lock/unlock a module."""
+    """View modules embed, enable/disable, lock/unlock, or reload a module."""
     if name is None and action is None:
-        await ctx.send(embed=build_modules_embed())
+        available = list_available_modules()
+        view = ModuleControlView() if available else None
+        await ctx.send(embed=build_modules_embed(), view=view)
         return
 
     if name is None or action is None:
-        await ctx.send("Usage: `!mod` or `!mod <name> <true|false|lock|unlock>`")
+        await ctx.send(
+            embed=make_feedback_embed(
+                "Invalid Syntax",
+                "Use `!mod` to open the control panel, or:\n`!mod <name> <enable|disable|lock|unlock|reload>`",
+                WARN_AMBER,
+            )
+        )
         return
 
     mod_name = name.lower().removesuffix(".py")
     available = list_available_modules()
 
     if mod_name in RESERVED_FILES or mod_name not in available:
-        await ctx.send(f"Module `{mod_name}` not found in root directory.")
+        avail_list = ", ".join(f"`{m}`" for m in available) or "*None*"
+        await ctx.send(
+            embed=make_feedback_embed(
+                "Module Not Found",
+                f"Could not find **`{mod_name}`** in the root directory.\n**Available:** {avail_list}",
+                ERROR_DARK,
+            )
+        )
         return
 
     parsed = parse_action(action)
     if parsed is None:
-        await ctx.send("Invalid action. Use `true`, `false`, `lock`, or `unlock`.")
+        await ctx.send(
+            embed=make_feedback_embed(
+                "Invalid Action",
+                f"`{action}` is not a valid action.\n**Valid actions:** `enable` (`true`), `disable` (`false`), `lock`, `unlock`, `reload`",
+                WARN_AMBER,
+            )
+        )
         return
 
     mode, state = parsed
-    is_loaded = mod_name in bot.extensions
-
-    if mode == "enable":
-        if state:
-            if is_loaded:
-                await ctx.send(f"Module `{mod_name}` is already **enabled**.")
-                return
-            try:
-                await bot.load_extension(mod_name)
-                bot._configure_all_app_commands()
-                await bot.tree.sync()
-                await ctx.send(f"Module `{mod_name}` is now **enabled** (synced `/` commands).")
-            except Exception as e:
-                await ctx.send(f"Failed to enable `{mod_name}`: `{e}`")
-        else:
-            if not is_loaded:
-                await ctx.send(f"Module `{mod_name}` is already **disabled**.")
-                return
-            try:
-                await bot.unload_extension(mod_name)
-                bot.locked_modules.discard(mod_name)
-                await bot.tree.sync()
-                await ctx.send(f"Module `{mod_name}` is now **disabled** (synced `/` commands).")
-            except Exception as e:
-                await ctx.send(f"Failed to disable `{mod_name}`: `{e}`")
-
-    elif mode == "lock":
-        if state:
-            if mod_name in bot.locked_modules:
-                await ctx.send(f"Module `{mod_name}` is already **locked** to `{OWNER_ID}`.")
-                return
-            bot.locked_modules.add(mod_name)
-            await ctx.send(f"Module `{mod_name}` is now **locked** to `{OWNER_ID}`.")
-        else:
-            if mod_name not in bot.locked_modules:
-                await ctx.send(f"Module `{mod_name}` is already **unlocked**.")
-                return
-            bot.locked_modules.discard(mod_name)
-            await ctx.send(f"Module `{mod_name}` is now **unlocked**.")
+    ok, message = await execute_module_action(mod_name, mode, state)
+    await ctx.send(
+        embed=make_feedback_embed(
+            "Juniper — Module Updated" if ok else "Juniper — Notice",
+            message,
+            JUNIPER_RED if ok else WARN_AMBER,
+        )
+    )
 
 
 @mod_command.error
@@ -236,7 +432,13 @@ async def mod_command_error(ctx: commands.Context, error):
     if isinstance(error, commands.CheckFailure):
         return
     if isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
-        await ctx.send("Usage: `!mod` or `!mod <name> <true|false|lock|unlock>`")
+        await ctx.send(
+            embed=make_feedback_embed(
+                "Invalid Syntax",
+                "Usage: `!mod` or `!mod <name> <true|false|lock|unlock|reload>`",
+                WARN_AMBER,
+            )
+        )
     else:
         raise error
 
