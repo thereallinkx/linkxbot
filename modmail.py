@@ -9,7 +9,7 @@ from discord.ext import commands
 
 try:
     from main import ERROR_DARK, JUNIPER_RED, OWNER_ID, WARN_AMBER, make_feedback_embed
-except ImportError:  # pragma: no cover
+except ImportError:
     OWNER_ID = 1192929013669298319
     JUNIPER_RED = discord.Color.from_rgb(224, 36, 36)
     WARN_AMBER = discord.Color.from_rgb(241, 196, 15)
@@ -133,7 +133,7 @@ def _build_welcome_embed() -> discord.Embed:
 
 
 class EditDraftModal(discord.ui.Modal, title="Edit Modmail Message"):
-    def __init__(self, session: ModmailSessionView):
+    def __init__(self, session: "ModmailSessionView"):
         super().__init__()
         self.session = session
         self.draft_input = discord.ui.TextInput(
@@ -157,7 +157,7 @@ class EditDraftModal(discord.ui.Modal, title="Edit Modmail Message"):
 
 
 class CategorySelect(discord.ui.Select):
-    def __init__(self, session: ModmailSessionView, selected: CategoryType | None = None):
+    def __init__(self, session: "ModmailSessionView", selected: CategoryType | None = None):
         options = [
             discord.SelectOption(
                 label=cat,
@@ -201,7 +201,7 @@ class CategorySelect(discord.ui.Select):
 class ModmailSessionView(discord.ui.View):
     """Interactive DM modmail flow: Select Category -> Send One Message -> Confirm or Edit."""
 
-    def __init__(self, cog: Modmail, user_id: int):
+    def __init__(self, cog: "Modmail", user_id: int):
         super().__init__(timeout=600)
         self.cog = cog
         self.user_id = user_id
