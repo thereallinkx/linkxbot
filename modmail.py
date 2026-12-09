@@ -8,19 +8,42 @@ from discord import app_commands
 from discord.ext import commands
 
 try:
-    from main import ERROR_DARK, JUNIPER_RED, OWNER_ID, WARN_AMBER, make_feedback_embed
+    from main import (
+        OWNER_ID,
+        XM_ERROR,
+        XM_PRIMARY,
+        XM_SUCCESS,
+        XM_WARNING,
+        is_module_locked,
+        make_embed,
+    )
 except ImportError:
     OWNER_ID = 1192929013669298319
-    JUNIPER_RED = discord.Color.from_rgb(224, 36, 36)
-    WARN_AMBER = discord.Color.from_rgb(241, 196, 15)
-    ERROR_DARK = discord.Color.from_rgb(153, 27, 27)
+    XM_PRIMARY = discord.Color.from_rgb(200, 25, 35)
+    XM_SUCCESS = discord.Color.from_rgb(34, 139, 87)
+    XM_WARNING = discord.Color.from_rgb(218, 165, 32)
+    XM_ERROR = discord.Color.from_rgb(136, 18, 24)
 
-    def make_feedback_embed(
-        title: str, description: str, color: discord.Color = JUNIPER_RED
+    def make_embed(
+        title: str,
+        description: str,
+        color: discord.Color = XM_PRIMARY,
+        fields: list[tuple[str, str, bool]] | None = None,
     ) -> discord.Embed:
-        embed = discord.Embed(title=title, description=description, color=color)
-        embed.set_footer(text="Juniper Control System")
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=color,
+            timestamp=discord.utils.utcnow(),
+        )
+        if fields:
+            for name, value, inline in fields:
+                embed.add_field(name=name, value=value, inline=inline)
+        embed.set_footer(text="X Management • Administrative Control System")
         return embed
+
+    async def is_module_locked(bot: commands.Bot, mod_name: str) -> bool:
+        return False
 
 
 MODMAIL_DEST_CHANNEL_ID = 1579912617621725355
@@ -31,58 +54,58 @@ CategoryType = Literal["Bug Report", "Appeal", "Report", "Apply", "Other"]
 
 CATEGORY_PROMPTS: dict[CategoryType, tuple[str, str, discord.Color]] = {
     "Bug Report": (
-        "[JUNIPER] Modmail — Bug Report",
+        "X Management • Modmail — Bug Report",
         (
-            "Please send **ALL** of the following details in **ONE MESSAGE**:\n"
-            "• **What happened?** Describe the bug clearly.\n"
-            "• **Steps to reproduce:** How can we trigger it?\n"
-            "• **Expected vs. actual result:** What should happen vs. what happened?\n"
-            "• **Proof / Media:** Attach screenshots or clips if helpful.\n\n"
-            "*Send your single message now, or pick another category below.*"
+            "Please provide **all** of the following details in **one single message**:\n"
+            "• **Issue Summary:** Describe the bug or malfunction clearly.\n"
+            "• **Steps to Reproduce:** How can staff replicate the issue?\n"
+            "• **Expected vs. Actual Result:** What should occur versus what actually occurred?\n"
+            "• **Supporting Media:** Attach screenshots or video clips if applicable.\n\n"
+            "*Submit your single message now, or select a different category below.*"
         ),
-        WARN_AMBER,
+        XM_WARNING,
     ),
     "Appeal": (
-        "[JUNIPER] Modmail — Punishment Appeal",
+        "X Management • Modmail — Punishment Appeal",
         (
-            "Please send **ALL** of the following details in **ONE MESSAGE**:\n"
-            "• **Punishment & Case/Date:** What action are you appealing and when?\n"
-            "• **Your explanation / side of the story:** Why should we reconsider?\n"
-            "• **Context / Proof:** Any relevant context or uncropped evidence.\n\n"
-            "*Send your single message now, or pick another category below.*"
+            "Please provide **all** of the following details in **one single message**:\n"
+            "• **Action & Case / Date:** Which moderation action are you appealing, and when did it occur?\n"
+            "• **Statement:** Explain your perspective and why the action should be reconsidered.\n"
+            "• **Supporting Evidence:** Attach any relevant context or uncropped documentation.\n\n"
+            "*Submit your single message now, or select a different category below.*"
         ),
-        WARN_AMBER,
+        XM_WARNING,
     ),
     "Report": (
-        "[JUNIPER] Modmail — User / Rule Report",
+        "X Management • Modmail — User / Rule Report",
         (
-            "Please send **ALL** of the following details in **ONE MESSAGE**:\n"
-            "• **Who are you reporting?** Include their username and User ID.\n"
-            "• **Why are you reporting them?** Explain what rule was broken and what happened.\n"
-            "• **Uncropped proof:** Send proof that is **uncropped** (full screen/context, no heavy cropping).\n\n"
-            "*Send your single message now, or pick another category below.*"
+            "Please provide **all** of the following details in **one single message**:\n"
+            "• **Reported User:** Include their username and Discord User ID.\n"
+            "• **Violation Details:** Explain which rule was violated and describe what occurred.\n"
+            "• **Uncropped Evidence:** Attach **uncropped** screenshots or clips showing full context.\n\n"
+            "*Submit your single message now, or select a different category below.*"
         ),
-        JUNIPER_RED,
+        XM_PRIMARY,
     ),
     "Apply": (
-        "[JUNIPER] Modmail — Staff / Team Application",
+        "X Management • Modmail — Staff / Team Application",
         (
-            "Please send **ALL** of the following details in **ONE MESSAGE**:\n"
-            "• **Role / Position:** What are you applying for?\n"
-            "• **About you & experience:** Your age/timezone, relevant experience, and activity.\n"
-            "• **Why you:** Why should we pick you and how do you handle situations?\n\n"
-            "*Send your single message now, or pick another category below.*"
+            "Please provide **all** of the following details in **one single message**:\n"
+            "• **Role / Position:** Which position are you applying for?\n"
+            "• **Background & Experience:** Include your timezone, relevant experience, and availability.\n"
+            "• **Qualifications:** Explain why you are a strong fit and how you handle conflict.\n\n"
+            "*Submit your single message now, or select a different category below.*"
         ),
-        JUNIPER_RED,
+        XM_PRIMARY,
     ),
     "Other": (
-        "[JUNIPER] Modmail — General Inquiry",
+        "X Management • Modmail — General Inquiry",
         (
-            "Please send your full message in **ONE MESSAGE**.\n"
-            "• Include clear details, IDs, or links/attachments so staff can assist you quickly.\n\n"
-            "*Send your single message now, or pick another category below.*"
+            "Please submit your full inquiry in **one single message**.\n"
+            "• Include clear details, relevant IDs, or supporting attachments so staff can assist you promptly.\n\n"
+            "*Submit your single message now, or select a different category below.*"
         ),
-        JUNIPER_RED,
+        XM_PRIMARY,
     ),
 }
 
@@ -111,28 +134,36 @@ def _parse_banned_ids(content: str) -> list[int]:
 
 def _format_banned_ids(banned_ids: list[int]) -> str:
     if not banned_ids:
-        return "**[JUNIPER] MODMAIL BAN LIST**\n----------------------------------------\nBanned Users:\n*None*"
-    lines = "\n".join(f"[x] `{uid}`" for uid in banned_ids)
-    return f"**[JUNIPER] MODMAIL BAN LIST**\n----------------------------------------\nBanned Users:\n{lines}"
-
-
-def _build_welcome_embed() -> discord.Embed:
-    return make_feedback_embed(
-        "[JUNIPER] Modmail Center",
-        (
-            "Select a category from the menu below to start a modmail submission.\n\n"
-            "• **Bug Report** — Report glitches or broken features\n"
-            "• **Appeal** — Appeal a moderation action\n"
-            "• **Report** — Report a user or rule violation *(uncropped proof)*\n"
-            "• **Apply** — Submit an application\n"
-            "• **Other** — General questions or anything else\n\n"
-            "After you select an option, send your response in **ONE MESSAGE**."
-        ),
-        JUNIPER_RED,
+        return (
+            "**X MANAGEMENT — MODMAIL BAN REGISTRY**\n"
+            "----------------------------------------\n"
+            "**Restricted Users:**\n*None*"
+        )
+    lines = "\n".join(f"• `{uid}`" for uid in banned_ids)
+    return (
+        "**X MANAGEMENT — MODMAIL BAN REGISTRY**\n"
+        "----------------------------------------\n"
+        f"**Restricted Users:**\n{lines}"
     )
 
 
-class EditDraftModal(discord.ui.Modal, title="Edit Modmail Message"):
+def _build_welcome_embed() -> discord.Embed:
+    return make_embed(
+        "X Management • Modmail Center",
+        (
+            "Select a category from the menu below to initiate a modmail submission.\n\n"
+            "• **Bug Report** — Report technical issues or broken features\n"
+            "• **Appeal** — Submit a formal appeal for a moderation action\n"
+            "• **Report** — Report a user or rule violation *(uncropped evidence required)*\n"
+            "• **Apply** — Submit a staff or team application\n"
+            "• **Other** — General inquiries or administrative assistance\n\n"
+            "Once you select a category, send your complete submission in **one single message**."
+        ),
+        XM_PRIMARY,
+    )
+
+
+class EditDraftModal(discord.ui.Modal, title="Edit Modmail Submission"):
     def __init__(self, session: "ModmailSessionView"):
         super().__init__()
         self.session = session
@@ -163,13 +194,13 @@ class CategorySelect(discord.ui.Select):
             discord.SelectOption(
                 label=cat,
                 value=cat,
-                description=f"Open {cat} instructions",
+                description=f"View {cat} submission requirements",
                 default=(cat == selected),
             )
             for cat in ("Bug Report", "Appeal", "Report", "Apply", "Other")
         ]
         super().__init__(
-            placeholder="Choose a modmail category...",
+            placeholder="Select a modmail category...",
             min_values=1,
             max_values=1,
             options=options,
@@ -180,10 +211,10 @@ class CategorySelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         if interaction.user.id != self.session.user_id:
             await interaction.response.send_message(
-                embed=make_feedback_embed(
-                    "[x] Not Your Panel",
-                    "Open your own DM with Juniper to start modmail.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Session Restricted",
+                    "Open your own Direct Message with **X Management** to initiate a modmail session.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -237,7 +268,7 @@ class ModmailSessionView(discord.ui.View):
 
         if self.stage == "CONFIRM":
             confirm_btn = discord.ui.Button(
-                label="[+] Confirm & Send",
+                label="Confirm & Send",
                 style=discord.ButtonStyle.success,
                 row=1,
             )
@@ -245,7 +276,7 @@ class ModmailSessionView(discord.ui.View):
             self.add_item(confirm_btn)
 
             edit_btn = discord.ui.Button(
-                label="[~] Edit Message",
+                label="Edit Message",
                 style=discord.ButtonStyle.secondary,
                 row=1,
             )
@@ -253,7 +284,7 @@ class ModmailSessionView(discord.ui.View):
             self.add_item(edit_btn)
 
             cancel_btn = discord.ui.Button(
-                label="[-] Cancel",
+                label="Cancel",
                 style=discord.ButtonStyle.danger,
                 row=1,
             )
@@ -263,7 +294,7 @@ class ModmailSessionView(discord.ui.View):
     def build_category_embed(self) -> discord.Embed:
         assert self.category is not None
         title, desc, color = CATEGORY_PROMPTS[self.category]
-        return make_feedback_embed(title, desc, color)
+        return make_embed(title, desc, color)
 
     def build_confirm_embed(self) -> discord.Embed:
         cat_label = self.category or "Other"
@@ -275,24 +306,24 @@ class ModmailSessionView(discord.ui.View):
         if self.draft_attachments:
             att_line = "\n\n**Attachments:**\n" + "\n".join(f"• {url}" for url in self.draft_attachments)
 
-        return make_feedback_embed(
-            f"[JUNIPER] Confirm Modmail — {cat_label}",
+        return make_embed(
+            f"X Management • Review Submission ({cat_label})",
             (
-                "Please review your message below. Click **Confirm & Send** to forward it to staff, "
-                "or **Edit Message** to change it.\n"
+                "Please verify your submission below. Select **Confirm & Send** to transmit it to staff, "
+                "or **Edit Message** to revise your text.\n"
                 "----------------------------------------\n"
                 f"{body}{att_line}"
             ),
-            WARN_AMBER,
+            XM_WARNING,
         )
 
     async def _on_confirm(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
-                embed=make_feedback_embed(
-                    "[x] Not Your Panel",
-                    "This panel belongs to another user.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Session Restricted",
+                    "This submission panel belongs to another user.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -312,28 +343,28 @@ class ModmailSessionView(discord.ui.View):
             self.stage = "SUBMITTED"
             self.refresh_components()
             self.cog.active_sessions.pop(self.user_id, None)
-            done_embed = make_feedback_embed(
-                "[+] Modmail Sent",
-                f"Your **{self.category or 'Other'}** modmail has been delivered to staff for review.",
-                JUNIPER_RED,
+            done_embed = make_embed(
+                "Modmail Dispatched",
+                f"Your **{self.category or 'Other'}** submission has been delivered to **X Management** staff for review.",
+                XM_SUCCESS,
             )
             await interaction.edit_original_response(embed=done_embed, view=self)
             self.stop()
         else:
-            err_embed = make_feedback_embed(
-                "[!] Delivery Failed",
+            err_embed = make_embed(
+                "Transmission Failed",
                 status_msg,
-                ERROR_DARK,
+                XM_ERROR,
             )
             await interaction.followup.send(embed=err_embed, ephemeral=True)
 
     async def _on_edit_modal(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
-                embed=make_feedback_embed(
-                    "[x] Not Your Panel",
-                    "This panel belongs to another user.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Session Restricted",
+                    "This submission panel belongs to another user.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -346,10 +377,10 @@ class ModmailSessionView(discord.ui.View):
     async def _on_cancel(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
-                embed=make_feedback_embed(
-                    "[x] Not Your Panel",
-                    "This panel belongs to another user.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Session Restricted",
+                    "This submission panel belongs to another user.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -363,7 +394,7 @@ class ModmailSessionView(discord.ui.View):
 
 
 class Modmail(commands.Cog):
-    """DM modmail intake with confirmation/editing and owner-managed modmail ban list."""
+    """X Management DM modmail intake with confirmation/editing and stateless ban registry."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -374,10 +405,10 @@ class Modmail(commands.Cog):
         if thread is None:
             thread = await self.bot.fetch_channel(MAILBAN_THREAD_ID)
         if not isinstance(thread, discord.Thread):
-            raise RuntimeError(f"Mailban thread `{MAILBAN_THREAD_ID}` is not a thread.")
+            raise RuntimeError(f"Mailban thread `{MAILBAN_THREAD_ID}` is not a valid thread.")
         if thread.parent_id and thread.parent_id != MAILBAN_FORUM_CHANNEL_ID:
             raise RuntimeError(
-                f"Thread `{MAILBAN_THREAD_ID}` is not inside forum `{MAILBAN_FORUM_CHANNEL_ID}`."
+                f"Thread `{MAILBAN_THREAD_ID}` is not inside channel `{MAILBAN_FORUM_CHANNEL_ID}`."
             )
         if thread.archived:
             try:
@@ -394,7 +425,7 @@ class Modmail(commands.Cog):
             if bot_id is not None and message.author.id != bot_id:
                 continue
             low = message.content.lower()
-            if "mail ban list" in low or "banned users" in low:
+            if "mail ban" in low or "banned users" in low or "restricted users" in low:
                 return thread, message, _parse_banned_ids(message.content)
 
         return thread, None, []
@@ -420,10 +451,10 @@ class Modmail(commands.Cog):
 
     async def _reject_if_mailbanned(self, interaction: discord.Interaction) -> bool:
         if await self.is_mailbanned(interaction.user.id):
-            embed = make_feedback_embed(
-                "[x] Modmail Restricted",
-                "You are banned from using modmail and cannot send messages.",
-                ERROR_DARK,
+            embed = make_embed(
+                "Modmail Access Restricted",
+                "Your account is restricted from using **X Management** modmail.",
+                XM_ERROR,
             )
             if interaction.response.is_done():
                 await interaction.followup.send(embed=embed, ephemeral=True)
@@ -435,19 +466,19 @@ class Modmail(commands.Cog):
     async def _add_mailban(self, user_id: int) -> tuple[bool, str]:
         thread, msg, banned_ids = await self._get_mailban_state()
         if user_id in banned_ids:
-            return False, f"`{user_id}` is already on the modmail ban list."
+            return False, f"`{user_id}` is already listed in the modmail ban registry."
         banned_ids.append(user_id)
         await self._save_mailban_state(thread, msg, banned_ids)
         self.active_sessions.pop(user_id, None)
-        return True, f"Banned `{user_id}` from modmail in <#{MAILBAN_THREAD_ID}>."
+        return True, f"Restricted `{user_id}` from **X Management** modmail in <#{MAILBAN_THREAD_ID}>."
 
     async def _remove_mailban(self, user_id: int) -> tuple[bool, str]:
         thread, msg, banned_ids = await self._get_mailban_state()
         if user_id not in banned_ids:
-            return False, f"`{user_id}` is not on the modmail ban list."
+            return False, f"`{user_id}` is not listed in the modmail ban registry."
         banned_ids.remove(user_id)
         await self._save_mailban_state(thread, msg, banned_ids)
-        return True, f"Unbanned `{user_id}` from modmail in <#{MAILBAN_THREAD_ID}>."
+        return True, f"Restored modmail access for `{user_id}` in <#{MAILBAN_THREAD_ID}>."
 
     def _can_manage_mailbans(self, user: discord.abc.User | None) -> bool:
         return user is not None and user.id == OWNER_ID
@@ -478,9 +509,9 @@ class Modmail(commands.Cog):
             body = body[:3497] + "..."
 
         embed = discord.Embed(
-            title=f"[MODMAIL] {category}",
+            title=f"X Management • Modmail ({category})",
             description=body,
-            color=JUNIPER_RED,
+            color=XM_PRIMARY,
             timestamp=discord.utils.utcnow(),
         )
         embed.add_field(
@@ -496,7 +527,7 @@ class Modmail(commands.Cog):
 
         if attachment_urls:
             embed.add_field(
-                name="Attachments / Proof",
+                name="Attachments / Evidence",
                 value="\n".join(f"• {url}" for url in attachment_urls[:10]),
                 inline=False,
             )
@@ -504,7 +535,7 @@ class Modmail(commands.Cog):
         if hasattr(user, "display_avatar") and user.display_avatar:
             embed.set_thumbnail(url=user.display_avatar.url)
 
-        embed.set_footer(text=f"Juniper Modmail • User ID: {user.id}")
+        embed.set_footer(text=f"X Management Modmail • Sender ID: {user.id}")
         await dest.send(embed=embed)
         return True, "Sent."
 
@@ -519,12 +550,23 @@ class Modmail(commands.Cog):
         if isinstance(prefix, str) and message.content.startswith(prefix):
             return
 
+        # Respect module lock state from main.py for non-owner users
+        if message.author.id != OWNER_ID and await is_module_locked(self.bot, "modmail"):
+            await message.channel.send(
+                embed=make_embed(
+                    "Module Locked",
+                    "The **`Modmail`** module is currently locked by **X Management**.",
+                    XM_WARNING,
+                )
+            )
+            return
+
         if await self.is_mailbanned(message.author.id):
             await message.channel.send(
-                embed=make_feedback_embed(
-                    "[x] Modmail Restricted",
-                    "You are banned from modmail and cannot send messages.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Modmail Access Restricted",
+                    "Your account is restricted from using **X Management** modmail.",
+                    XM_ERROR,
                 )
             )
             return
@@ -545,10 +587,10 @@ class Modmail(commands.Cog):
 
         if session is not None and session.stage == "CONFIRM":
             await message.channel.send(
-                embed=make_feedback_embed(
-                    "[!] Draft Already Pending",
-                    "Use **Confirm & Send** or **Edit Message** on your preview panel above, or **Cancel** to start over.",
-                    WARN_AMBER,
+                embed=make_embed(
+                    "Submission Pending Review",
+                    "Use **Confirm & Send** or **Edit Message** on your review panel above, or **Cancel** to reset.",
+                    XM_WARNING,
                 )
             )
             return
@@ -562,84 +604,85 @@ class Modmail(commands.Cog):
     async def mailban_prefix(self, ctx: commands.Context, target: str):
         if not self._can_manage_mailbans(ctx.author):
             await ctx.send(
-                embed=make_feedback_embed("[x] Access Denied", f"Only `{OWNER_ID}` can ban from modmail.", ERROR_DARK)
+                embed=make_embed("Access Denied", f"This command is restricted to `{OWNER_ID}`.", XM_ERROR)
             )
             return
         uid = _parse_user_id(target)
         if uid is None:
             await ctx.send(
-                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER)
+                embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING)
             )
             return
         ok, msg = await self._add_mailban(uid)
         await ctx.send(
-            embed=make_feedback_embed("[+] Mailban Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER)
+            embed=make_embed("Mailban Registry Updated" if ok else "Notice", msg, XM_SUCCESS if ok else XM_WARNING)
         )
 
     @commands.command(name="mailunban")
     async def mailunban_prefix(self, ctx: commands.Context, target: str):
         if not self._can_manage_mailbans(ctx.author):
             await ctx.send(
-                embed=make_feedback_embed("[x] Access Denied", f"Only `{OWNER_ID}` can unban from modmail.", ERROR_DARK)
+                embed=make_embed("Access Denied", f"This command is restricted to `{OWNER_ID}`.", XM_ERROR)
             )
             return
         uid = _parse_user_id(target)
         if uid is None:
             await ctx.send(
-                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER)
+                embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING)
             )
             return
         ok, msg = await self._remove_mailban(uid)
         await ctx.send(
-            embed=make_feedback_embed("[+] Mailban Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER)
+            embed=make_embed("Mailban Registry Updated" if ok else "Notice", msg, XM_SUCCESS if ok else XM_WARNING)
         )
 
-    @app_commands.command(name="mailban", description="Ban a user from sending modmail (owner only).")
+    @app_commands.command(name="mailban", description="Restrict a user from submitting X Management modmail (Owner Only).")
     @app_commands.describe(user="User mention or Discord user ID")
     async def mailban_slash(self, interaction: discord.Interaction, user: str):
         if not self._can_manage_mailbans(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", f"Only `{OWNER_ID}` can ban from modmail.", ERROR_DARK),
+                embed=make_embed("Access Denied", f"This command is restricted to `{OWNER_ID}`.", XM_ERROR),
                 ephemeral=True,
             )
             return
         uid = _parse_user_id(user)
         if uid is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER),
+                embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING),
                 ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
         ok, msg = await self._add_mailban(uid)
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Mailban Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            embed=make_embed("Mailban Registry Updated" if ok else "Notice", msg, XM_SUCCESS if ok else XM_WARNING),
             ephemeral=True,
         )
 
-    @app_commands.command(name="mailunban", description="Unban a user from sending modmail (owner only).")
+    @app_commands.command(name="mailunban", description="Restore a user's access to X Management modmail (Owner Only).")
     @app_commands.describe(user="User mention or Discord user ID")
     async def mailunban_slash(self, interaction: discord.Interaction, user: str):
         if not self._can_manage_mailbans(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", f"Only `{OWNER_ID}` can unban from modmail.", ERROR_DARK),
+                embed=make_embed("Access Denied", f"This command is restricted to `{OWNER_ID}`.", XM_ERROR),
                 ephemeral=True,
             )
             return
         uid = _parse_user_id(user)
         if uid is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER),
+                embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING),
                 ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
         ok, msg = await self._remove_mailban(uid)
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Mailban Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            embed=make_embed("Mailban Registry Updated" if ok else "Notice", msg, XM_SUCCESS if ok else XM_WARNING),
             ephemeral=True,
         )
 
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(Modmail(bot))
+```[cite: 1]
