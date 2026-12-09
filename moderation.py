@@ -10,19 +10,44 @@ from discord.ext import commands
 
 # Imported from main.py with safe fallbacks so standalone syntax checks still pass
 try:
-    from main import ERROR_DARK, JUNIPER_RED, OWNER_ID, WARN_AMBER, make_feedback_embed
+    from main import (
+        OWNER_ID,
+        XM_ERROR,
+        XM_PRIMARY,
+        XM_WARNING,
+        is_module_locked,
+        is_server_approved,
+        make_embed,
+    )
 except ImportError:  # pragma: no cover
     OWNER_ID = 1192929013669298319
-    JUNIPER_RED = discord.Color.from_rgb(224, 36, 36)
-    WARN_AMBER = discord.Color.from_rgb(241, 196, 15)
-    ERROR_DARK = discord.Color.from_rgb(153, 27, 27)
+    XM_PRIMARY = discord.Color.from_rgb(200, 25, 35)
+    XM_WARNING = discord.Color.from_rgb(218, 165, 32)
+    XM_ERROR = discord.Color.from_rgb(136, 18, 24)
 
-    def make_feedback_embed(
-        title: str, description: str, color: discord.Color = JUNIPER_RED
+    def make_embed(
+        title: str,
+        description: str,
+        color: discord.Color = XM_PRIMARY,
+        fields: list[tuple[str, str, bool]] | None = None,
     ) -> discord.Embed:
-        embed = discord.Embed(title=title, description=description, color=color)
-        embed.set_footer(text="Juniper Control System")
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=color,
+            timestamp=discord.utils.utcnow(),
+        )
+        if fields:
+            for name, value, inline in fields:
+                embed.add_field(name=name, value=value, inline=inline)
+        embed.set_footer(text="X Management • Administrative Control System")
         return embed
+
+    async def is_server_approved(bot: commands.Bot, guild_id: int) -> bool:
+        return True
+
+    async def is_module_locked(bot: commands.Bot, mod_name: str) -> bool:
+        return False
 
 
 MODLOG_CHANNEL_ID = 1579874773197127801
@@ -32,11 +57,11 @@ STAFF_THREAD_ID = 1579906177527980124
 ActionType = Literal["WARN", "MUTE", "KICK", "BAN", "SOFTBAN"]
 
 ACTION_COLORS: dict[str, discord.Color] = {
-    "WARN": WARN_AMBER,
-    "MUTE": WARN_AMBER,
-    "KICK": JUNIPER_RED,
-    "BAN": ERROR_DARK,
-    "SOFTBAN": JUNIPER_RED,
+    "WARN": XM_WARNING,
+    "MUTE": XM_WARNING,
+    "KICK": XM_PRIMARY,
+    "BAN": XM_ERROR,
+    "SOFTBAN": XM_PRIMARY,
 }
 
 CASE_TITLE_RE = re.compile(r"^\[(?:VOIDED\s*-\s*)?CASE\s*#(\d+)\]\s*\|\s*([A-Z]+)$")
@@ -141,10 +166,10 @@ def _parse_staff_lists(content: str) -> tuple[list[int], list[int]]:
     for raw_line in content.splitlines():
         line = raw_line.strip().strip("*`")
         lower = line.lower().rstrip(":")
-        if lower in {"high admins", "high admin", "[#] high admins", "[+] high admins"}:
+        if lower in {"high admins", "high admin", "[#] high admins", "[+] high admins", "■ high admins"}:
             section = "high_admins"
             continue
-        if lower in {"moderators", "moderator", "mods", "mod", "[+] moderators", "[~] moderators"}:
+        if lower in {"moderators", "moderator", "mods", "mod", "[+] moderators", "[~] moderators", "● moderators"}:
             section = "moderators"
             continue
 
@@ -162,20 +187,20 @@ def _parse_staff_lists(content: str) -> tuple[list[int], list[int]]:
 
 def _format_staff_lists(high_admins: list[int], moderators: list[int]) -> str:
     ha_block = (
-        "\n".join(f"[#] `{uid}`" for uid in high_admins)
+        "\n".join(f"■ `{uid}`" for uid in high_admins)
         if high_admins
         else "*None assigned*"
     )
     mod_block = (
-        "\n".join(f"[+] `{uid}`" for uid in moderators)
+        "\n".join(f"● `{uid}`" for uid in moderators)
         if moderators
         else "*None assigned*"
     )
     return (
-        "**[JUNIPER] STAFF ACCESS CACHE**\n"
+        "**X MANAGEMENT — STAFF ACCESS REGISTRY**\n"
         "----------------------------------------\n"
-        f"High Admins:\n{ha_block}\n\n"
-        f"Moderators:\n{mod_block}"
+        f"**High Admins:**\n{ha_block}\n\n"
+        f"**Moderators:**\n{mod_block}"
     )
 
 
@@ -192,7 +217,7 @@ def _build_case_embed(
     void_reason: str | None = None,
 ) -> discord.Embed:
     title_prefix = f"[VOIDED - CASE #{case_number}]" if voided else f"[CASE #{case_number}]"
-    color = ERROR_DARK if voided else ACTION_COLORS.get(action, JUNIPER_RED)
+    color = XM_ERROR if voided else ACTION_COLORS.get(action, XM_PRIMARY)
 
     embed = discord.Embed(
         title=f"{title_prefix} | {action}",
@@ -241,7 +266,7 @@ def _build_case_embed(
     if hasattr(target, "display_avatar") and target.display_avatar:
         embed.set_thumbnail(url=target.display_avatar.url)
 
-    embed.set_footer(text=f"Juniper Modlogs • Case #{case_number}")
+    embed.set_footer(text=f"X Management • Case #{case_number}")
     return embed
 
 
@@ -259,7 +284,7 @@ class PanelActionModal(discord.ui.Modal):
 
         self.reason_input = discord.ui.TextInput(
             label="Reason",
-            placeholder="Enter moderation reason...",
+            placeholder="Enter formal moderation reason...",
             style=discord.TextStyle.paragraph,
             required=False,
             max_length=500,
@@ -310,7 +335,7 @@ class UserModPanelView(discord.ui.View):
         self.clear_items()
 
         warn_btn = discord.ui.Button(
-            label="[+] Warn",
+            label="Warn",
             style=discord.ButtonStyle.secondary,
             row=0,
         )
@@ -318,7 +343,7 @@ class UserModPanelView(discord.ui.View):
         self.add_item(warn_btn)
 
         mute_btn = discord.ui.Button(
-            label="[~] Mute",
+            label="Mute",
             style=discord.ButtonStyle.secondary,
             disabled=self.guild is None,
             row=0,
@@ -327,7 +352,7 @@ class UserModPanelView(discord.ui.View):
         self.add_item(mute_btn)
 
         kick_btn = discord.ui.Button(
-            label="[!] Kick",
+            label="Kick",
             style=discord.ButtonStyle.danger,
             disabled=(not self.can_high_mod) or (self.guild is None),
             row=0,
@@ -336,7 +361,7 @@ class UserModPanelView(discord.ui.View):
         self.add_item(kick_btn)
 
         ban_btn = discord.ui.Button(
-            label="[#] Ban",
+            label="Ban",
             style=discord.ButtonStyle.danger,
             disabled=(not self.can_high_mod) or (self.guild is None),
             row=0,
@@ -345,7 +370,7 @@ class UserModPanelView(discord.ui.View):
         self.add_item(ban_btn)
 
         refresh_btn = discord.ui.Button(
-            label="[~] Refresh Logs",
+            label="Refresh Logs",
             style=discord.ButtonStyle.primary,
             row=1,
         )
@@ -355,10 +380,10 @@ class UserModPanelView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.requester_id:
             await interaction.response.send_message(
-                embed=make_feedback_embed(
-                    "[x] Panel Locked",
-                    "Only the staff member who opened this panel can use its buttons.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Panel Locked",
+                    "Only the staff member who opened this panel may operate its controls.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -367,10 +392,10 @@ class UserModPanelView(discord.ui.View):
         tier = await self.cog._resolve_user_tier(interaction.user.id)
         if tier is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed(
-                    "[x] Access Revoked",
-                    f"UID `{interaction.user.id}` is no longer on the allowed moderation list.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Access Revoked",
+                    f"UID `{interaction.user.id}` is no longer authorized under **X Management** moderation.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -387,10 +412,10 @@ class UserModPanelView(discord.ui.View):
     ):
         if action in {"KICK", "BAN"} and not self.can_high_mod:
             await interaction.response.send_message(
-                embed=make_feedback_embed(
-                    "[x] High Admin Required",
-                    "Moderators can only **Warn** and **Mute**. **Kick** and **Ban** require High Admin or Owner.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "High Admin Clearance Required",
+                    "Moderators may only issue **Warnings** and **Mutes**. **Kick** and **Ban** actions require High Admin or Owner clearance.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -431,10 +456,10 @@ class UserModPanelView(discord.ui.View):
         tier = await self.cog._resolve_user_tier(interaction.user.id)
         if tier is None:
             await interaction.followup.send(
-                embed=make_feedback_embed(
-                    "[x] Access Denied",
-                    f"UID `{interaction.user.id}` is not on the allowed moderation list.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Access Denied",
+                    f"UID `{interaction.user.id}` is not on the authorized **X Management** staff list.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -443,10 +468,10 @@ class UserModPanelView(discord.ui.View):
         is_ha = tier in {"OWNER", "HIGH_ADMIN"}
         if action in {"KICK", "BAN"} and not is_ha:
             await interaction.followup.send(
-                embed=make_feedback_embed(
-                    "[x] High Admin Required",
-                    "Moderators can only **Warn** and **Mute**. **Kick** and **Ban** require High Admin or Owner.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "High Admin Clearance Required",
+                    "Moderators may only issue **Warnings** and **Mutes**. **Kick** and **Ban** actions require High Admin or Owner clearance.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -498,7 +523,7 @@ class UserModPanelView(discord.ui.View):
                     )
             elif action == "BAN":
                 if self.guild is None:
-                    ok, msg = False, "Ban requires a server context."
+                    ok, msg = False, "Ban actions require a server context."
                 else:
                     ok, msg = await self.cog._perform_ban(
                         guild=self.guild,
@@ -508,9 +533,9 @@ class UserModPanelView(discord.ui.View):
                         reason=reason,
                     )
             else:
-                ok, msg = False, "Unknown action."
+                ok, msg = False, "Unrecognized moderation action."
         except discord.Forbidden:
-            ok, msg = False, "Discord rejected the action due to missing bot permissions or role hierarchy."
+            ok, msg = False, "Discord rejected the action due to missing permissions or role hierarchy."
         except discord.HTTPException as exc:
             ok, msg = False, f"Discord API error: `{exc}`"
 
@@ -527,17 +552,17 @@ class UserModPanelView(discord.ui.View):
             await interaction.message.edit(embed=panel_embed, view=self)
 
         await interaction.followup.send(
-            embed=make_feedback_embed(
-                f"[+] {action} Executed" if ok else "[!] Action Failed",
+            embed=make_embed(
+                f"{action} Executed" if ok else "Action Failed",
                 msg,
-                JUNIPER_RED if ok else ERROR_DARK,
+                XM_PRIMARY if ok else XM_ERROR,
             ),
             ephemeral=True,
         )
 
 
 class Moderation(commands.Cog):
-    """Moderation commands & panel backed directly by Discord channels/threads as source of truth."""
+    """X Management Moderation Suite backed directly by Discord channels and threads."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -558,8 +583,10 @@ class Moderation(commands.Cog):
             raise RuntimeError(f"Staff thread `{STAFF_THREAD_ID}` is not a forum/text thread.")
         if thread.parent_id and thread.parent_id != STAFF_FORUM_CHANNEL_ID:
             raise RuntimeError(
-                f"Thread `{STAFF_THREAD_ID}` is not inside forum `{STAFF_FORUM_CHANNEL_ID}`."
+                f"Thread `{STAFF_THREAD_ID}` is not inside channel `{STAFF_FORUM_CHANNEL_ID}`."
             )
+        if thread.archived:
+            await thread.edit(archived=False)
         return thread
 
     async def _get_staff_state(
@@ -595,7 +622,7 @@ class Moderation(commands.Cog):
     async def _add_high_admin(self, user_id: int) -> tuple[bool, str]:
         thread, msg, high_admins, moderators = await self._get_staff_state()
         if user_id in high_admins:
-            return False, f"`{user_id}` is already listed under **High Admins**."
+            return False, f"`{user_id}` is already registered under **High Admins**."
 
         if user_id in moderators:
             moderators.remove(user_id)
@@ -607,9 +634,9 @@ class Moderation(commands.Cog):
     async def _add_moderator(self, user_id: int) -> tuple[bool, str]:
         thread, msg, high_admins, moderators = await self._get_staff_state()
         if user_id in high_admins:
-            return False, f"`{user_id}` is already a **High Admin** (higher access than Moderator)."
+            return False, f"`{user_id}` already holds **High Admin** clearance."
         if user_id in moderators:
-            return False, f"`{user_id}` is already listed under **Moderators**."
+            return False, f"`{user_id}` is already registered under **Moderators**."
 
         moderators.append(user_id)
         await self._save_staff_state(thread, msg, high_admins, moderators)
@@ -627,7 +654,7 @@ class Moderation(commands.Cog):
             removed_from.append("Moderators")
 
         if not removed_from:
-            return False, f"`{user_id}` is not on the **High Admins** or **Moderators** list."
+            return False, f"`{user_id}` is not listed under **High Admins** or **Moderators**."
 
         await self._save_staff_state(thread, msg, high_admins, moderators)
         return True, (
@@ -657,83 +684,169 @@ class Moderation(commands.Cog):
         uid = user.id if user else None
         return (await self._resolve_user_tier(uid)) in {"OWNER", "HIGH_ADMIN"}
 
+    async def build_user_panel_embed(
+        self,
+        *,
+        guild: discord.Guild | None,
+        actor: discord.abc.User,
+        target_id: int,
+        can_high_mod: bool,
+    ) -> discord.Embed:
+        """Build the interactive user moderation panel embed with live case history."""
+        target_member = guild.get_member(target_id) if guild else None
+        if target_member is None and guild is not None:
+            try:
+                target_member = await guild.fetch_member(target_id)
+            except (discord.NotFound, discord.HTTPException):
+                target_member = None
+
+        target_user: discord.abc.User | None = target_member
+        if target_user is None:
+            try:
+                target_user = await self.bot.fetch_user(target_id)
+            except discord.NotFound:
+                target_user = None
+
+        channel = await self._resolve_modlog_channel()
+        all_cases = await self._fetch_all_cases(channel)
+
+        active_cases: list[tuple[int, discord.Embed]] = []
+        voided_count = 0
+        for case_num, _, case_embed in all_cases:
+            if _extract_target_id(case_embed) == target_id:
+                if _is_voided(case_embed):
+                    voided_count += 1
+                else:
+                    active_cases.append((case_num, case_embed))
+
+        display_name = str(target_user) if target_user else f"Unknown User (`{target_id}`)"
+        membership_status = (
+            f"In Server (`{guild.name}`)"
+            if target_member is not None
+            else ("Not in Server" if guild is not None else "Direct Message Context")
+        )
+        clearance_label = "High Admin / Owner" if can_high_mod else "Moderator"
+
+        embed = discord.Embed(
+            title=f"X Management • User Moderation Panel",
+            description=(
+                f"**Target:** {display_name} (`{target_id}`)\n"
+                f"**Server Status:** {membership_status}\n"
+                f"**Operator:** {actor} • **Clearance:** `{clearance_label}`"
+            ),
+            color=XM_PRIMARY,
+            timestamp=discord.utils.utcnow(),
+        )
+
+        if target_user and hasattr(target_user, "display_avatar") and target_user.display_avatar:
+            embed.set_thumbnail(url=target_user.display_avatar.url)
+
+        embed.add_field(
+            name="Record Summary",
+            value=f"**Active Cases:** `{len(active_cases)}`  •  **Voided Cases:** `{voided_count}`",
+            inline=False,
+        )
+
+        if active_cases:
+            recent_lines: list[str] = []
+            for case_num, case_embed in active_cases[-8:]:
+                action = _extract_action(case_embed)
+                reason = _get_field_value(case_embed, "Reason").replace("\n", " ")
+                if len(reason) > 75:
+                    reason = reason[:72] + "..."
+                recent_lines.append(f"• **Case #{case_num}** (`{action}`) — {reason}")
+            embed.add_field(
+                name="Recent Active Cases",
+                value="\n".join(recent_lines),
+                inline=False,
+            )
+        else:
+            embed.add_field(
+                name="Recent Active Cases",
+                value="*No active moderation records on file.*",
+                inline=False,
+            )
+
+        embed.set_footer(text=f"X Management • Target ID: {target_id}")
+        return embed
+
     async def _build_modhelp_embed(self, user: discord.abc.User | None) -> discord.Embed:
         uid = user.id if user else 0
         tier = await self._resolve_user_tier(uid)
 
         tier_badges = {
-            "OWNER": "[#] `Owner` (Full Access)",
-            "HIGH_ADMIN": "[#] `High Admin` (Mod + Kick/Ban + Staff Lists)",
-            "MODERATOR": "[+] `Moderator` (Warn + Mute + Cases + Panel)",
-            None: "[-] `Unlisted` (Not in Staff Cache Thread)",
+            "OWNER": "■ `Owner` (Full System Clearance)",
+            "HIGH_ADMIN": "■ `High Admin` (Moderation + Kick/Ban + Staff Registry)",
+            "MODERATOR": "● `Moderator` (Warn + Mute + Cases + User Panel)",
+            None: "○ `Unlisted` (Not in Staff Registry Thread)",
         }
-        status_line = tier_badges.get(tier, "[-] `Unlisted`")
+        status_line = tier_badges.get(tier, "○ `Unlisted`")
 
         try:
             _, _, high_admins, moderators = await self._get_staff_state()
             cache_summary = (
-                f"**Live Staff Cache:** `{len(high_admins)}` High Admin(s) • "
+                f"**Live Staff Registry:** `{len(high_admins)}` High Admin(s) • "
                 f"`{len(moderators)}` Moderator(s) in <#{STAFF_THREAD_ID}>"
             )
         except Exception as exc:
-            cache_summary = f"**Live Staff Cache:** `[!] Unable to read thread: {exc}`"
+            cache_summary = f"**Live Staff Registry:** `Unable to read thread: {exc}`"
 
         embed = discord.Embed(
-            title="[JUNIPER] Moderation Command & System Guide",
-            color=JUNIPER_RED if tier is not None else WARN_AMBER,
+            title="X Management • Moderation Command & System Guide",
+            color=XM_PRIMARY if tier is not None else XM_WARNING,
             timestamp=discord.utils.utcnow(),
         )
         embed.description = (
-            f"**Executor UID:** `{uid}`\n"
-            f"**Verified Access:** {status_line}\n"
+            f"**Operator UID:** `{uid}`\n"
+            f"**Clearance Level:** {status_line}\n"
             f"{cache_summary}\n"
-            f"**Modlog Source:** <#{MODLOG_CHANNEL_ID}> *(Zero local cache files)*"
+            f"**Modlog Repository:** <#{MODLOG_CHANNEL_ID}> *(Stateless Discord Storage)*"
         )
 
         embed.add_field(
-            name="[~] Quick Moderation Panel",
+            name="Interactive User Panel",
             value=(
                 "• `!<@user>` or `!<user_id>` — Opens the user's live modlog & action panel\n"
-                "• **Moderators** can trigger **Warn** & **Mute** from the panel\n"
-                "• **High Admins & Owner** can also trigger **Kick** & **Ban**"
+                "• **Moderators** may issue **Warn** & **Mute** actions from the panel\n"
+                "• **High Admins & Owner** may also issue **Kick** & **Ban** actions"
             ),
             inline=False,
         )
 
         embed.add_field(
-            name="[+] Core Moderation Commands (`!` & `/`)",
+            name="Core Moderation Commands (`!` & `/`)",
             value=(
-                "• `!warn` / `/warn <user> [reason]` — Issue a warning & create a case\n"
+                "• `!warn` / `/warn <user> [reason]` — Issue a warning & log a case\n"
                 "• `!mute` / `/mute <member> [duration] [reason]` — Timeout (`10m`, `2h`, `7d`, `1w`; max `28d`)\n"
                 "• `!kick` / `/kick <member> [reason]` — Kick member *(High Admin / Owner)*\n"
-                "• `!ban` / `/ban <user> [delete_days] [reason]` — Ban user (`0-7`d purge) *(High Admin / Owner)*\n"
-                "• `!softban` / `/softban <member> [delete_days] [reason]` — Ban + unban purge (`1-7`d) *(High Admin / Owner)*"
+                "• `!ban` / `/ban <user> [delete_days] [reason]` — Ban user (`0–7`d purge) *(High Admin / Owner)*\n"
+                "• `!softban` / `/softban <member> [delete_days] [reason]` — Ban + unban purge (`1–7`d) *(High Admin / Owner)*"
             ),
             inline=False,
         )
 
         embed.add_field(
-            name="[#] Case Lookup, Editing & Voiding (`!` & `/`)",
+            name="Case Lookup, Editing & Voiding (`!` & `/`)",
             value=(
                 "• `!cases` / `/cases <user_id>` — View active cases for a user ID\n"
                 "• `!editcase` / `/editcase <case_#> <reason>` — Update a case's reason in modlogs\n"
-                "• `!delcase` / `/delcase <case_#> [reason]` — Turn embed red (`#991b1b`) & void from active history"
+                "• `!delcase` / `/delcase <case_#> [reason]` — Mark embed crimson & void from active history"
             ),
             inline=False,
         )
 
         embed.add_field(
-            name="[@] Staff List Commands (`!` & `/`) — High Admin / Owner",
+            name="Staff Registry Commands (`!` & `/`) — High Admin / Owner",
             value=(
-                "• `!allowmod` / `/allowmod <user_or_id>` — Add UID under `Moderators:`\n"
-                "• `!allowhighmod` (alias `!allowadmin`) / `/allowhighmod <user_or_id>` — Add UID under `High Admins:`\n"
-                "• `!removemod` / `/removemod <user_or_id>` — Remove UID from staff lists"
+                "• `!allowmod` / `/allowmod <user_or_id>` — Register UID under `Moderators`\n"
+                "• `!allowhighmod` (alias `!allowadmin`) / `/allowhighmod <user_or_id>` — Register UID under `High Admins`\n"
+                "• `!removemod` / `/removemod <user_or_id>` — Revoke UID from staff lists"
             ),
             inline=False,
         )
 
         embed.set_footer(
-            text=f"Juniper Moderation • Forum {STAFF_FORUM_CHANNEL_ID} / Thread {STAFF_THREAD_ID}"
+            text=f"X Management Moderation • Channel {STAFF_FORUM_CHANNEL_ID} / Thread {STAFF_THREAD_ID}"
         )
         return embed
 
@@ -802,16 +915,16 @@ class Moderation(commands.Cog):
         guild: discord.Guild,
     ) -> str | None:
         if self.bot.user and target.id == self.bot.user.id:
-            return "You cannot moderate Juniper."
+            return "You cannot moderate **X Management**."
         if target.id == OWNER_ID and actor.id != OWNER_ID:
-            return "You cannot moderate the bot owner."
+            return "You cannot moderate the system owner."
         if target.id == guild.owner_id:
             return "You cannot moderate the server owner."
 
         bot_id = self.bot.user.id if self.bot.user else None
         bot_member = guild.me or (guild.get_member(bot_id) if bot_id else None)
         if bot_member and target.top_role >= bot_member.top_role and bot_member.id != guild.owner_id:
-            return "My highest role is not high enough to moderate that member."
+            return "The bot's highest role is insufficient to moderate that member."
 
         if isinstance(actor, discord.Member) and actor.id != guild.owner_id and actor.id != OWNER_ID:
             if target.top_role >= actor.top_role:
@@ -971,10 +1084,10 @@ class Moderation(commands.Cog):
             desc = f"No active modlog cases found for user ID `{user_id}`."
             if voided_count:
                 desc += f"\n*({voided_count} voided case(s) excluded)*"
-            return make_feedback_embed(
-                f"[MODLOG] History for `{user_id}`",
+            return make_embed(
+                f"X Management • Modlog History (`{user_id}`)",
                 desc,
-                JUNIPER_RED,
+                XM_PRIMARY,
             )
 
         lines: list[str] = []
@@ -983,17 +1096,17 @@ class Moderation(commands.Cog):
             reason = _get_field_value(embed, "Reason").replace("\n", " ")
             if len(reason) > 90:
                 reason = reason[:87] + "..."
-            lines.append(f"**Case #{case_num}** • `{action}` — {reason}")
+            lines.append(f"• **Case #{case_num}** (`{action}`) — {reason}")
 
         summary = (
-            f"**Active Cases:** `{len(active_cases)}` | **Voided:** `{voided_count}`\n"
+            f"**Active Cases:** `{len(active_cases)}`  •  **Voided:** `{voided_count}`\n"
             "----------------------------------------\n"
             + "\n".join(lines)
         )
-        return make_feedback_embed(
-            f"[MODLOG] History for `{user_id}`",
+        return make_embed(
+            f"X Management • Modlog History (`{user_id}`)",
             summary,
-            JUNIPER_RED,
+            XM_PRIMARY,
         )
 
     async def _perform_edit_case(
@@ -1024,7 +1137,7 @@ class Moderation(commands.Cog):
         deleter: discord.abc.User,
         void_reason: str | None = None,
     ) -> tuple[bool, str]:
-        """Turn the modlog embed red and void it from user history rather than erasing the log."""
+        """Turn the modlog embed crimson and void it from user history rather than erasing the log."""
         channel = await self._resolve_modlog_channel()
         found = await self._find_case(channel, case_number)
         if not found:
@@ -1032,9 +1145,9 @@ class Moderation(commands.Cog):
 
         message, embed = found
         if _is_voided(embed):
-            if embed.color != ERROR_DARK:
+            if embed.color != XM_ERROR:
                 updated = embed.copy()
-                updated.color = ERROR_DARK
+                updated.color = XM_ERROR
                 await message.edit(embed=updated)
             return False, f"Case `#{case_number}` is already **voided**."
 
@@ -1048,7 +1161,7 @@ class Moderation(commands.Cog):
 
         voided_embed = discord.Embed(
             title=f"[VOIDED - CASE #{case_number}] | {action}",
-            color=ERROR_DARK,
+            color=XM_ERROR,
             timestamp=discord.utils.utcnow(),
         )
         voided_embed.add_field(
@@ -1082,11 +1195,11 @@ class Moderation(commands.Cog):
         )
         if embed.thumbnail and embed.thumbnail.url:
             voided_embed.set_thumbnail(url=embed.thumbnail.url)
-        voided_embed.set_footer(text=f"Juniper Modlogs • Case #{case_number} (Voided)")
+        voided_embed.set_footer(text=f"X Management • Case #{case_number} (Voided)")
 
         await message.edit(embed=voided_embed)
         return True, (
-            f"Voided **Case #{case_number}** (embed turned red and excluded from active history)."
+            f"Voided **Case #{case_number}** (embed marked crimson and excluded from active history)."
         )
 
     # ------------------------------------------------------------------
@@ -1117,13 +1230,36 @@ class Moderation(commands.Cog):
         if target_id is None:
             return
 
+        # Enforce server authorization and module lock for non-owner users
+        if message.author.id != OWNER_ID:
+            if message.guild is not None:
+                if not await is_server_approved(self.bot, message.guild.id):
+                    await message.channel.send(
+                        embed=make_embed(
+                            "Unauthorized Server",
+                            "This server is not currently under **X Management**.",
+                            XM_ERROR,
+                        )
+                    )
+                    return
+
+            if await is_module_locked(self.bot, "moderation"):
+                await message.channel.send(
+                    embed=make_embed(
+                        "Module Locked",
+                        "The **`Moderation`** module is currently locked by **X Management**.",
+                        XM_WARNING,
+                    )
+                )
+                return
+
         tier = await self._resolve_user_tier(message.author.id)
         if tier is None:
             await message.channel.send(
-                embed=make_feedback_embed(
-                    "[x] Access Denied",
-                    f"UID `{message.author.id}` is not on the allowed moderation list.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Access Denied",
+                    f"UID `{message.author.id}` is not on the authorized **X Management** staff list.",
+                    XM_ERROR,
                 )
             )
             return
@@ -1153,25 +1289,25 @@ class Moderation(commands.Cog):
         tier = await self._resolve_user_tier(ctx.author.id if ctx.author else None)
         if tier is None:
             await ctx.send(
-                embed=make_feedback_embed(
-                    "[x] Access Denied",
-                    f"UID `{ctx.author.id}` is not on the allowed moderation list.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Access Denied",
+                    f"UID `{ctx.author.id}` is not on the authorized **X Management** staff list.",
+                    XM_ERROR,
                 )
             )
             return
         embed = await self._build_modhelp_embed(ctx.author)
         await ctx.send(embed=embed)
 
-    @app_commands.command(name="modhelp", description="Show how Juniper moderation, modlogs, and staff lists work.")
+    @app_commands.command(name="modhelp", description="Display the X Management moderation command and system guide.")
     async def modhelp_slash(self, interaction: discord.Interaction):
         tier = await self._resolve_user_tier(interaction.user.id if interaction.user else None)
         if tier is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed(
-                    "[x] Access Denied",
-                    f"UID `{interaction.user.id}` is not on the allowed moderation list.",
-                    ERROR_DARK,
+                embed=make_embed(
+                    "Access Denied",
+                    f"UID `{interaction.user.id}` is not on the authorized **X Management** staff list.",
+                    XM_ERROR,
                 ),
                 ephemeral=True,
             )
@@ -1187,105 +1323,105 @@ class Moderation(commands.Cog):
     @commands.command(name="allowmod")
     async def allowmod_prefix(self, ctx: commands.Context, target: str):
         if not await self._is_high_admin_or_owner(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", "Only High Admins or the owner may manage staff clearance.", XM_ERROR))
             return
         uid = _parse_user_id(target)
         if uid is None:
-            await ctx.send(embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER))
+            await ctx.send(embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING))
             return
         ok, msg = await self._add_moderator(uid)
-        await ctx.send(embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+        await ctx.send(embed=make_embed("Staff Registry Updated" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING))
 
     @commands.command(name="allowhighmod", aliases=["allowadmin"])
     async def allowhighmod_prefix(self, ctx: commands.Context, target: str):
         if not await self._is_high_admin_or_owner(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", "Only High Admins or the owner may manage staff clearance.", XM_ERROR))
             return
         uid = _parse_user_id(target)
         if uid is None:
-            await ctx.send(embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER))
+            await ctx.send(embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING))
             return
         ok, msg = await self._add_high_admin(uid)
-        await ctx.send(embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+        await ctx.send(embed=make_embed("Staff Registry Updated" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING))
 
     @commands.command(name="removemod")
     async def removemod_prefix(self, ctx: commands.Context, target: str):
         if not await self._is_high_admin_or_owner(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", "Only High Admins or the owner may manage staff clearance.", XM_ERROR))
             return
         uid = _parse_user_id(target)
         if uid is None:
-            await ctx.send(embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER))
+            await ctx.send(embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING))
             return
         ok, msg = await self._remove_staff(uid)
-        await ctx.send(embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+        await ctx.send(embed=make_embed("Staff Registry Updated" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING))
 
-    @app_commands.command(name="allowmod", description="Add a user ID to the Moderators list.")
+    @app_commands.command(name="allowmod", description="Register a user ID under Moderators in X Management.")
     @app_commands.describe(user="User mention or Discord user ID")
     async def allowmod_slash(self, interaction: discord.Interaction, user: str):
         if not await self._is_high_admin_or_owner(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK),
+                embed=make_embed("Access Denied", "Only High Admins or the owner may manage staff clearance.", XM_ERROR),
                 ephemeral=True,
             )
             return
         uid = _parse_user_id(user)
         if uid is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER),
+                embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING),
                 ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
         ok, msg = await self._add_moderator(uid)
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            embed=make_embed("Staff Registry Updated" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING),
             ephemeral=True,
         )
 
-    @app_commands.command(name="allowhighmod", description="Add a user ID to the High Admins list.")
+    @app_commands.command(name="allowhighmod", description="Register a user ID under High Admins in X Management.")
     @app_commands.describe(user="User mention or Discord user ID")
     async def allowhighmod_slash(self, interaction: discord.Interaction, user: str):
         if not await self._is_high_admin_or_owner(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK),
+                embed=make_embed("Access Denied", "Only High Admins or the owner may manage staff clearance.", XM_ERROR),
                 ephemeral=True,
             )
             return
         uid = _parse_user_id(user)
         if uid is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER),
+                embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING),
                 ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
         ok, msg = await self._add_high_admin(uid)
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            embed=make_embed("Staff Registry Updated" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING),
             ephemeral=True,
         )
 
-    @app_commands.command(name="removemod", description="Remove a user ID from Moderators and High Admins.")
+    @app_commands.command(name="removemod", description="Revoke a user ID from Moderators and High Admins.")
     @app_commands.describe(user="User mention or Discord user ID")
     async def removemod_slash(self, interaction: discord.Interaction, user: str):
         if not await self._is_high_admin_or_owner(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can manage staff access.", ERROR_DARK),
+                embed=make_embed("Access Denied", "Only High Admins or the owner may manage staff clearance.", XM_ERROR),
                 ephemeral=True,
             )
             return
         uid = _parse_user_id(user)
         if uid is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Invalid User", "Provide a valid user mention or user ID.", WARN_AMBER),
+                embed=make_embed("Invalid User", "Provide a valid user mention or Discord user ID.", XM_WARNING),
                 ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
         ok, msg = await self._remove_staff(uid)
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Staff Updated" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            embed=make_embed("Staff Registry Updated" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING),
             ephemeral=True,
         )
 
@@ -1298,10 +1434,10 @@ class Moderation(commands.Cog):
         self, ctx: commands.Context, member: discord.User, *, reason: str = "No reason provided"
     ):
         if not await self._can_moderate(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", f"UID `{ctx.author.id}` is not on the allowed moderation list.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", f"UID `{ctx.author.id}` is not on the authorized **X Management** staff list.", XM_ERROR))
             return
         ok, msg = await self._perform_warn(guild=ctx.guild, moderator=ctx.author, target=member, reason=reason)
-        await ctx.send(embed=make_feedback_embed("[+] Warn Logged" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+        await ctx.send(embed=make_embed("Warning Logged" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING))
 
     @commands.command(name="mute", aliases=["timeout"])
     async def mute_prefix(
@@ -1313,28 +1449,28 @@ class Moderation(commands.Cog):
         reason: str = "No reason provided",
     ):
         if ctx.guild is None:
-            await ctx.send(embed=make_feedback_embed("[!] Guild Required", "Run `/mute` or `!mute` inside a server.", WARN_AMBER))
+            await ctx.send(embed=make_embed("Server Required", "Run `/mute` or `!mute` inside an authorized server.", XM_WARNING))
             return
         if not await self._can_moderate(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", f"UID `{ctx.author.id}` is not on the allowed moderation list.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", f"UID `{ctx.author.id}` is not on the authorized **X Management** staff list.", XM_ERROR))
             return
         ok, msg = await self._perform_mute(
             guild=ctx.guild, moderator=ctx.author, target=member, duration_raw=duration, reason=reason
         )
-        await ctx.send(embed=make_feedback_embed("[+] Member Muted" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK))
+        await ctx.send(embed=make_embed("Member Muted" if ok else "Action Failed", msg, XM_PRIMARY if ok else XM_ERROR))
 
     @commands.command(name="kick")
     async def kick_prefix(
         self, ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"
     ):
         if ctx.guild is None:
-            await ctx.send(embed=make_feedback_embed("[!] Guild Required", "Run `/kick` or `!kick` inside a server.", WARN_AMBER))
+            await ctx.send(embed=make_embed("Server Required", "Run `/kick` or `!kick` inside an authorized server.", XM_WARNING))
             return
         if not await self._is_high_admin_or_owner(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can kick.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", "Only High Admins or the owner may kick members.", XM_ERROR))
             return
         ok, msg = await self._perform_kick(guild=ctx.guild, moderator=ctx.author, target=member, reason=reason)
-        await ctx.send(embed=make_feedback_embed("[+] Member Kicked" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK))
+        await ctx.send(embed=make_embed("Member Kicked" if ok else "Action Failed", msg, XM_PRIMARY if ok else XM_ERROR))
 
     @commands.command(name="ban")
     async def ban_prefix(
@@ -1346,16 +1482,16 @@ class Moderation(commands.Cog):
         reason: str = "No reason provided",
     ):
         if ctx.guild is None:
-            await ctx.send(embed=make_feedback_embed("[!] Guild Required", "Run `/ban` or `!ban` inside a server.", WARN_AMBER))
+            await ctx.send(embed=make_embed("Server Required", "Run `/ban` or `!ban` inside an authorized server.", XM_WARNING))
             return
         if not await self._is_high_admin_or_owner(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can ban.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", "Only High Admins or the owner may ban users.", XM_ERROR))
             return
         target: discord.abc.User = ctx.guild.get_member(user.id) or user
         ok, msg = await self._perform_ban(
             guild=ctx.guild, moderator=ctx.author, target=target, delete_days=delete_days, reason=reason
         )
-        await ctx.send(embed=make_feedback_embed("[+] User Banned" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK))
+        await ctx.send(embed=make_embed("User Banned" if ok else "Action Failed", msg, XM_PRIMARY if ok else XM_ERROR))
 
     @commands.command(name="softban")
     async def softban_prefix(
@@ -1367,20 +1503,20 @@ class Moderation(commands.Cog):
         reason: str = "No reason provided",
     ):
         if ctx.guild is None:
-            await ctx.send(embed=make_feedback_embed("[!] Guild Required", "Run `/softban` or `!softban` inside a server.", WARN_AMBER))
+            await ctx.send(embed=make_embed("Server Required", "Run `/softban` or `!softban` inside an authorized server.", XM_WARNING))
             return
         if not await self._is_high_admin_or_owner(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can softban.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", "Only High Admins or the owner may softban members.", XM_ERROR))
             return
         ok, msg = await self._perform_softban(
             guild=ctx.guild, moderator=ctx.author, target=member, delete_days=delete_days, reason=reason
         )
-        await ctx.send(embed=make_feedback_embed("[+] Member Softbanned" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK))
+        await ctx.send(embed=make_embed("Member Softbanned" if ok else "Action Failed", msg, XM_PRIMARY if ok else XM_ERROR))
 
     @commands.command(name="cases", aliases=["modlogs", "history"])
     async def history_prefix(self, ctx: commands.Context, user_id: int):
         if not await self._can_moderate(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", f"UID `{ctx.author.id}` is not on the allowed moderation list.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", f"UID `{ctx.author.id}` is not on the authorized **X Management** staff list.", XM_ERROR))
             return
         embed = await self._perform_history(user_id)
         await ctx.send(embed=embed)
@@ -1388,22 +1524,22 @@ class Moderation(commands.Cog):
     @commands.command(name="editcase")
     async def editcase_prefix(self, ctx: commands.Context, case_number: int, *, new_reason: str):
         if not await self._can_moderate(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", f"UID `{ctx.author.id}` is not on the allowed moderation list.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", f"UID `{ctx.author.id}` is not on the authorized **X Management** staff list.", XM_ERROR))
             return
         ok, msg = await self._perform_edit_case(case_number=case_number, new_reason=new_reason, editor=ctx.author)
-        await ctx.send(embed=make_feedback_embed("[+] Case Edited" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+        await ctx.send(embed=make_embed("Case Updated" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING))
 
     @commands.command(name="delcase", aliases=["voidcase"])
     async def delcase_prefix(
         self, ctx: commands.Context, case_number: int, *, void_reason: str | None = None
     ):
         if not await self._can_moderate(ctx.author):
-            await ctx.send(embed=make_feedback_embed("[x] Access Denied", f"UID `{ctx.author.id}` is not on the allowed moderation list.", ERROR_DARK))
+            await ctx.send(embed=make_embed("Access Denied", f"UID `{ctx.author.id}` is not on the authorized **X Management** staff list.", XM_ERROR))
             return
         ok, msg = await self._perform_delete_case(
             case_number=case_number, deleter=ctx.author, void_reason=void_reason
         )
-        await ctx.send(embed=make_feedback_embed("[+] Case Voided" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER))
+        await ctx.send(embed=make_embed("Case Voided" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING))
 
     # ------------------------------------------------------------------
     # Slash Commands (/warn, /mute, /kick, /ban, /softban, /cases, /editcase, /delcase)
@@ -1416,14 +1552,14 @@ class Moderation(commands.Cog):
     ):
         if not await self._can_moderate(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", f"UID `{interaction.user.id}` is not on the allowed moderation list.", ERROR_DARK),
+                embed=make_embed("Access Denied", f"UID `{interaction.user.id}` is not on the authorized **X Management** staff list.", XM_ERROR),
                 ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
         ok, msg = await self._perform_warn(guild=interaction.guild, moderator=interaction.user, target=member, reason=reason)
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Warn Logged" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            embed=make_embed("Warning Logged" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING),
             ephemeral=True,
         )
 
@@ -1438,13 +1574,13 @@ class Moderation(commands.Cog):
     ):
         if interaction.guild is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Guild Required", "This command requires a server context.", WARN_AMBER),
+                embed=make_embed("Server Required", "This command requires a server context.", XM_WARNING),
                 ephemeral=True,
             )
             return
         if not await self._can_moderate(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", f"UID `{interaction.user.id}` is not on the allowed moderation list.", ERROR_DARK),
+                embed=make_embed("Access Denied", f"UID `{interaction.user.id}` is not on the authorized **X Management** staff list.", XM_ERROR),
                 ephemeral=True,
             )
             return
@@ -1453,7 +1589,7 @@ class Moderation(commands.Cog):
             guild=interaction.guild, moderator=interaction.user, target=member, duration_raw=duration, reason=reason
         )
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Member Muted" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK),
+            embed=make_embed("Member Muted" if ok else "Action Failed", msg, XM_PRIMARY if ok else XM_ERROR),
             ephemeral=True,
         )
 
@@ -1464,20 +1600,20 @@ class Moderation(commands.Cog):
     ):
         if interaction.guild is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Guild Required", "This command requires a server context.", WARN_AMBER),
+                embed=make_embed("Server Required", "This command requires a server context.", XM_WARNING),
                 ephemeral=True,
             )
             return
         if not await self._is_high_admin_or_owner(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can kick.", ERROR_DARK),
+                embed=make_embed("Access Denied", "Only High Admins or the owner may kick members.", XM_ERROR),
                 ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
         ok, msg = await self._perform_kick(guild=interaction.guild, moderator=interaction.user, target=member, reason=reason)
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Member Kicked" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK),
+            embed=make_embed("Member Kicked" if ok else "Action Failed", msg, XM_PRIMARY if ok else XM_ERROR),
             ephemeral=True,
         )
 
@@ -1492,13 +1628,13 @@ class Moderation(commands.Cog):
     ):
         if interaction.guild is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Guild Required", "This command requires a server context.", WARN_AMBER),
+                embed=make_embed("Server Required", "This command requires a server context.", XM_WARNING),
                 ephemeral=True,
             )
             return
         if not await self._is_high_admin_or_owner(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can ban.", ERROR_DARK),
+                embed=make_embed("Access Denied", "Only High Admins or the owner may ban users.", XM_ERROR),
                 ephemeral=True,
             )
             return
@@ -1508,7 +1644,7 @@ class Moderation(commands.Cog):
             guild=interaction.guild, moderator=interaction.user, target=target, delete_days=delete_days, reason=reason
         )
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] User Banned" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK),
+            embed=make_embed("User Banned" if ok else "Action Failed", msg, XM_PRIMARY if ok else XM_ERROR),
             ephemeral=True,
         )
 
@@ -1523,13 +1659,13 @@ class Moderation(commands.Cog):
     ):
         if interaction.guild is None:
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Guild Required", "This command requires a server context.", WARN_AMBER),
+                embed=make_embed("Server Required", "This command requires a server context.", XM_WARNING),
                 ephemeral=True,
             )
             return
         if not await self._is_high_admin_or_owner(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", "Only High Admins or the owner can softban.", ERROR_DARK),
+                embed=make_embed("Access Denied", "Only High Admins or the owner may softban members.", XM_ERROR),
                 ephemeral=True,
             )
             return
@@ -1538,7 +1674,7 @@ class Moderation(commands.Cog):
             guild=interaction.guild, moderator=interaction.user, target=member, delete_days=delete_days, reason=reason
         )
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Member Softbanned" if ok else "[!] Action Failed", msg, JUNIPER_RED if ok else ERROR_DARK),
+            embed=make_embed("Member Softbanned" if ok else "Action Failed", msg, XM_PRIMARY if ok else XM_ERROR),
             ephemeral=True,
         )
 
@@ -1547,13 +1683,13 @@ class Moderation(commands.Cog):
     async def history_slash(self, interaction: discord.Interaction, user_id: str):
         if not await self._can_moderate(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", f"UID `{interaction.user.id}` is not on the allowed moderation list.", ERROR_DARK),
+                embed=make_embed("Access Denied", f"UID `{interaction.user.id}` is not on the authorized **X Management** staff list.", XM_ERROR),
                 ephemeral=True,
             )
             return
         if not user_id.isdigit():
             await interaction.response.send_message(
-                embed=make_feedback_embed("[!] Invalid ID", "Provide a numeric Discord user ID.", WARN_AMBER),
+                embed=make_embed("Invalid ID", "Provide a numeric Discord user ID.", XM_WARNING),
                 ephemeral=True,
             )
             return
@@ -1566,25 +1702,25 @@ class Moderation(commands.Cog):
     async def editcase_slash(self, interaction: discord.Interaction, case_number: int, reason: str):
         if not await self._can_moderate(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", f"UID `{interaction.user.id}` is not on the allowed moderation list.", ERROR_DARK),
+                embed=make_embed("Access Denied", f"UID `{interaction.user.id}` is not on the authorized **X Management** staff list.", XM_ERROR),
                 ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
         ok, msg = await self._perform_edit_case(case_number=case_number, new_reason=reason, editor=interaction.user)
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Case Edited" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            embed=make_embed("Case Updated" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING),
             ephemeral=True,
         )
 
-    @app_commands.command(name="delcase", description="Void a modlog case (turns embed red and removes from active history).")
+    @app_commands.command(name="delcase", description="Void a modlog case (turns embed crimson and removes from active history).")
     @app_commands.describe(case_number="Case number to void", reason="Optional note explaining why the case is voided")
     async def delcase_slash(
         self, interaction: discord.Interaction, case_number: int, reason: str | None = None
     ):
         if not await self._can_moderate(interaction.user):
             await interaction.response.send_message(
-                embed=make_feedback_embed("[x] Access Denied", f"UID `{interaction.user.id}` is not on the allowed moderation list.", ERROR_DARK),
+                embed=make_embed("Access Denied", f"UID `{interaction.user.id}` is not on the authorized **X Management** staff list.", XM_ERROR),
                 ephemeral=True,
             )
             return
@@ -1593,7 +1729,7 @@ class Moderation(commands.Cog):
             case_number=case_number, deleter=interaction.user, void_reason=reason
         )
         await interaction.followup.send(
-            embed=make_feedback_embed("[+] Case Voided" if ok else "[!] Notice", msg, JUNIPER_RED if ok else WARN_AMBER),
+            embed=make_embed("Case Voided" if ok else "Notice", msg, XM_PRIMARY if ok else XM_WARNING),
             ephemeral=True,
         )
 
