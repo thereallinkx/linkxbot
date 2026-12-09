@@ -6,18 +6,37 @@ from discord import app_commands
 from discord.ext import commands
 
 try:
-    from main import ERROR_DARK, JUNIPER_RED, OWNER_ID, WARN_AMBER, make_feedback_embed
+    from main import (
+        OWNER_ID,
+        XM_ERROR,
+        XM_PRIMARY,
+        XM_SUCCESS,
+        XM_WARNING,
+        make_embed,
+    )
 except ImportError:  # pragma: no cover
     OWNER_ID = 1192929013669298319
-    JUNIPER_RED = discord.Color.from_rgb(224, 36, 36)
-    WARN_AMBER = discord.Color.from_rgb(241, 196, 15)
-    ERROR_DARK = discord.Color.from_rgb(153, 27, 27)
+    XM_PRIMARY = discord.Color.from_rgb(200, 25, 35)
+    XM_SUCCESS = discord.Color.from_rgb(34, 139, 87)
+    XM_WARNING = discord.Color.from_rgb(218, 165, 32)
+    XM_ERROR = discord.Color.from_rgb(136, 18, 24)
 
-    def make_feedback_embed(
-        title: str, description: str, color: discord.Color = JUNIPER_RED
+    def make_embed(
+        title: str,
+        description: str,
+        color: discord.Color = XM_PRIMARY,
+        fields: list[tuple[str, str, bool]] | None = None,
     ) -> discord.Embed:
-        embed = discord.Embed(title=title, description=description, color=color)
-        embed.set_footer(text="Juniper Control System")
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=color,
+            timestamp=discord.utils.utcnow(),
+        )
+        if fields:
+            for name, value, inline in fields:
+                embed.add_field(name=name, value=value, inline=inline)
+        embed.set_footer(text="X Management • Administrative Control System")
         return embed
 
 
@@ -40,14 +59,14 @@ def _format_uptime(started_at: float) -> str:
 
 def _latency_color(gateway_ms: float) -> discord.Color:
     if gateway_ms <= 150:
-        return JUNIPER_RED
+        return XM_SUCCESS
     if gateway_ms <= 350:
-        return WARN_AMBER
-    return ERROR_DARK
+        return XM_WARNING
+    return XM_ERROR
 
 
 class Test(commands.Cog):
-    """Formal diagnostic and connectivity check for Juniper."""
+    """Formal diagnostic and connectivity check for X Management."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -62,7 +81,7 @@ class Test(commands.Cog):
         gateway_ms = round(self.bot.latency * 1000, 2)
         color = _latency_color(gateway_ms)
 
-        bot_tag = str(self.bot.user) if self.bot.user else "Juniper"
+        bot_tag = str(self.bot.user) if self.bot.user else "X Management"
         bot_id = self.bot.user.id if self.bot.user else 0
         loaded_exts = len(self.bot.extensions)
         loaded_cogs = len(self.bot.cogs)
@@ -70,7 +89,7 @@ class Test(commands.Cog):
         shard_id = self.bot.shard_id if self.bot.shard_id is not None else 0
 
         lines = [
-            f"**Service State:** `[+] ONLINE`",
+            "**Service State:** `ONLINE`",
             f"**Gateway Latency:** `{gateway_ms:.2f} ms`",
         ]
         if rtt_ms is not None:
@@ -84,12 +103,11 @@ class Test(commands.Cog):
             ]
         )
 
-        embed = make_feedback_embed(
-            "[JUNIPER] System Connectivity Report",
+        embed = make_embed(
+            "X Management • System Connectivity Report",
             "\n".join(lines),
             color=color,
         )
-        embed.timestamp = discord.utils.utcnow()
         embed.set_author(name=f"{bot_tag} ({bot_id})")
         return embed
 
@@ -98,10 +116,10 @@ class Test(commands.Cog):
         """Run a formal connectivity and latency diagnostic."""
         t0 = time.perf_counter()
         msg = await ctx.send(
-            embed=make_feedback_embed(
-                "[~] Juniper Diagnostic",
-                "Running gateway and round-trip checks...",
-                JUNIPER_RED,
+            embed=make_embed(
+                "X Management • Running Diagnostic",
+                "Executing gateway and round-trip latency checks...",
+                XM_PRIMARY,
             )
         )
         rtt_ms = (time.perf_counter() - t0) * 1000
@@ -110,16 +128,16 @@ class Test(commands.Cog):
 
     @app_commands.command(
         name="test",
-        description="Run a formal online status, gateway latency, and uptime check.",
+        description="Run an X Management online status, gateway latency, and uptime diagnostic.",
     )
     async def test_slash(self, interaction: discord.Interaction):
         """Slash diagnostic check."""
         t0 = time.perf_counter()
         await interaction.response.send_message(
-            embed=make_feedback_embed(
-                "[~] Juniper Diagnostic",
-                "Running gateway and round-trip checks...",
-                JUNIPER_RED,
+            embed=make_embed(
+                "X Management • Running Diagnostic",
+                "Executing gateway and round-trip latency checks...",
+                XM_PRIMARY,
             ),
             ephemeral=True,
         )
