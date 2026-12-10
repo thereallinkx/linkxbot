@@ -4,7 +4,8 @@ import asyncio
 import math
 import random
 import re
-from collections import Counter
+import time
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from typing import Literal
 
@@ -67,11 +68,24 @@ except ImportError:
         return emb
 
 
+# ---------------------------------------------------------------------------
+# Constants & Configuration
+# ---------------------------------------------------------------------------
+
 MODULE_KEY = "minigame"
 LEADERBOARD_CHANNEL_ID = 1580615117672808509
-MAX_ELO = 5000
+
 MIN_ELO = 0
+MAX_ELO = 5000
 STARTING_ELO = 0
+
+INACTIVITY_TIMEOUT_SECONDS = 600.0  # 10 minutes
+FARM_WINDOW_SECONDS = 300.0  # 5-minute rapid-play detection window
+FARM_MATCH_THRESHOLD = 4  # 4+ matches in 5 mins triggers anti-farm penalty
+FARM_ELO_THRESHOLD = 120  # 120+ Elo gained in 5 mins triggers anti-farm penalty
+FARM_PENALTY_DURATION_SECONDS = 600.0  # 10-minute reduced gain & Elo penalty
+FARM_GAIN_MULTIPLIER = 0.35
+FARM_FINE_ELO = 25
 
 GAME_KEYS = [
     "connect4",
@@ -84,8 +98,141 @@ GAME_KEYS = [
 ]
 TWO_PLAYER_ONLY_GAMES = {"connect4", "tictactoe"}
 
+CONNECT_THEMES: dict[str, tuple[str, str, str]] = {
+    "classic": ("🔴", "🟡", "Red vs Yellow"),
+    "neon": ("🔵", "🟠", "Blue vs Orange"),
+    "toxic": ("🟣", "🟢", "Purple vs Green"),
+    "crimson": ("❤️", "💀", "Crimson vs Skull"),
+}
+
+TTT_THEMES: dict[str, tuple[str, str, str]] = {
+    "classic": ("X", "O", "Classic X / O"),
+    "duel": ("⚔️", "🛡️", "Sword vs Shield"),
+    "elements": ("🔥", "❄️", "Fire vs Ice"),
+}
+
+COL_ICONS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟", "🇦", "🇧", "🇨", "🇩"]
+SUITS = ["♠", "♥", "♦", "♣"]
+RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
+SLOT_SYMBOLS = ["🍒", "🍋", "🍇", "🔔", "💎", "7️⃣"]
+SLOT_WEIGHTS = [30, 26, 20, 12, 8, 4]
+POKER_RANK_ORDER = {
+    "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7,
+    "8": 8, "9": 9, "10": 10, "J": 11, "Q": 12, "K": 13, "A": 14,
+}
+POKER_HAND_NAMES = {
+    9: "Five of a Kind",
+    8: "Straight Flush",
+    7: "Four of a Kind",
+    6: "Full House",
+    5: "Flush",
+    4: "Straight",
+    3: "Three of a Kind",
+    2: "Two Pair",
+    1: "One Pair",
+    0: "High Card",
+}
+
 _LB_LOCK = asyncio.Lock()
 
+
+# ---------------------------------------------------------------------------
+# Anti-Farming Tracker (In-Memory per Bot Process)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _FarmTracker:
+    match_times: dict[int, deque[float]]
+    recent_gains: dict[int, deque[tuple[float, int]]]
+    penalty_until: dict[int, float]
+    last_opponent: dict[int, tuple[int, float]]
+
+    def __init__(self) -> None:
+        self.match_times = defaultdict(deque)
+        self.recent_gains = defaultdict(deque)
+        self.penalty_until = {}
+        self.last_opponent = {}
+
+    def _prune(self, user_id: int, now: float) -> None:
+        mt = self.match_times[user_id]
+        while mt and now - mt[0] > FARM_WINDOW_SECONDS:
+            mt.popleft()
+        rg = self.recent_gains[user_id]
+        while rg and now - rg[0][0] > FARM_WINDOW_SECONDS:
+            rg.popleft()
+
+    def is_penalized(self, user_id: int, now: float | None = None) -> bool:
+        t = now if now is not None else time.monotonic()
+        return t < self.penalty_until.get(user_id, 0.0)
+
+    def penalty_remaining_sec(self, user_id: int, now: float | None = None) -> int:
+        t = now if now is not None else time.monotonic()
+        rem = self.penalty_until.get(user_id, 0.0) - t
+        return max(0, int(math.ceil(rem)))
+
+    def apply_match_and_check_farm(
+        self,
+        user_id: int,
+        opponent_id: int,
+        proposed_gain: int,
+        now: float | None = None,
+    ) -> tuple[int, str | None]:
+        """
+        Records a competitive match for `user_id`, dampens back-to-back farming against
+        the same opponent, applies 10-minute reduced gains if penalized, and triggers a
+        10-minute anti-farm penalty + Elo deduction if rapid farming is detected.
+        Returns (final_gain, optional_notice).
+        """
+        t = now if now is not None else time.monotonic()
+        self._prune(user_id, t)
+
+        mt = self.match_times[user_id]
+        mt.append(t)
+
+        adjusted_gain = max(1, proposed_gain)
+        notes: list[str] = []
+
+        # Dampen repeated instant rematches vs the exact same opponent within 3 minutes
+        prev_opp, prev_time = self.last_opponent.get(user_id, (-1, 0.0))
+        if prev_opp == opponent_id and (t - prev_time) < 180.0:
+            adjusted_gain = max(1, round(adjusted_gain * 0.5))
+            notes.append("repeat-opponent damper applied")
+        self.last_opponent[user_id] = (opponent_id, t)
+
+        # If currently under a 10-minute farming penalty, cut Elo gain
+        if self.is_penalized(user_id, t):
+            adjusted_gain = max(1, round(adjusted_gain * FARM_GAIN_MULTIPLIER))
+            rem_min = max(1, math.ceil(self.penalty_remaining_sec(user_id, t) / 60))
+            notes.append(f"anti-farm reduced gain ({rem_min}m left)")
+
+        rg = self.recent_gains[user_id]
+        rg.append((t, adjusted_gain))
+        window_gain = sum(g for _, g in rg)
+
+        # Detect rapid match farming or excessive Elo gain in 5 minutes
+        if len(mt) >= FARM_MATCH_THRESHOLD or window_gain >= FARM_ELO_THRESHOLD:
+            already_active = self.is_penalized(user_id, t)
+            self.penalty_until[user_id] = max(
+                self.penalty_until.get(user_id, 0.0),
+                t + FARM_PENALTY_DURATION_SECONDS,
+            )
+            if not already_active:
+                fine_applied = min(adjusted_gain + FARM_FINE_ELO, FARM_FINE_ELO)
+                final_gain = adjusted_gain - fine_applied
+                notes.append(
+                    f"⚠️ **Anti-Farm Triggered:** Rapid match pace detected — `-{fine_applied}` Elo penalty & **0.35x** Elo gain for **10m**."
+                )
+                return final_gain, " • ".join(notes)
+
+        return adjusted_gain, (" • ".join(notes) if notes else None)
+
+
+_FARM_TRACKER = _FarmTracker()
+
+
+# ---------------------------------------------------------------------------
+# Display & Permission Helpers
+# ---------------------------------------------------------------------------
 
 def _game_title(game: str) -> str:
     return {
@@ -145,7 +292,7 @@ async def _safe_send_ephemeral(interaction: discord.Interaction, content: str) -
 
 
 # ---------------------------------------------------------------------------
-# Channel-Backed Stateless Elo & Leaderboard System (Starts at 0 Elo -> 5000 Max)
+# Elo & Channel Leaderboard (0 -> 5000, Competitive 1v1 Only)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -214,10 +361,14 @@ def _format_lobby_player_card(stat: PlayerStats, rank_pos: int | None = None) ->
     rank_name = _elo_to_rank(stat.elo)
     badge = _rank_badge(rank_name)
     pos_str = f"`#{rank_pos}`" if rank_pos is not None else "`Unranked`"
+    farm_tag = ""
+    if _FARM_TRACKER.is_penalized(stat.user_id):
+        mins = max(1, math.ceil(_FARM_TRACKER.penalty_remaining_sec(stat.user_id) / 60))
+        farm_tag = f"\n⚠️ *Farm penalty: `{mins}m` left*"
     return (
         f"{badge} **{rank_name.title()}** ({pos_str})\n"
         f"⚡ **Elo:** `{stat.elo:,} / {MAX_ELO:,}`\n"
-        f"📊 **Record:** `{stat.wins}W - {stat.losses}L` (`{stat.win_rate:.0f}%`)"
+        f"📊 **Record:** `{stat.wins}W - {stat.losses}L` (`{stat.win_rate:.0f}%`){farm_tag}"
     )
 
 
@@ -225,56 +376,30 @@ def _compute_1v1_elo_deltas(
     winner_elo: int, loser_elo: int, difficulty_mult: float
 ) -> tuple[int, int]:
     """
-    Zero-start upward Elo curve [0 .. 5000]:
-    - Everyone starts at 0 Elo and climbs upward.
-    - Base K = 48 so early wins move players meaningfully through Bronze/Silver,
-      while upset wins against higher-Elo players and harder modified rulesets
-      yield substantial bonus Elo (up to ~2.25x).
-    - Losses are floored at 0 Elo and scaled gently at low ranks so newcomers aren't stuck.
+    Competitive 1v1 Elo progression starting from 0 up to 5000.
+    Generous climb curve in lower/mid tiers so competitive wins feel good,
+    with mild rookie loss protection below 400 Elo.
     """
-    mult = max(0.85, min(2.35, difficulty_mult))
-    expected_win = 1.0 / (1.0 + math.pow(10.0, (loser_elo - winner_elo) / 450.0))
+    mult = max(0.9, min(2.4, difficulty_mult))
+    expected_win = 1.0 / (1.0 + math.pow(10.0, (loser_elo - winner_elo) / 480.0))
 
-    # Upward climb boost for lower brackets, tapering gently near 4300+
-    if winner_elo < 1000:
-        climb_factor = 1.25
+    if winner_elo < 1200:
+        climb_factor = 1.35
     elif winner_elo < 4200:
-        climb_factor = 1.0
+        climb_factor = 1.05
     else:
         climb_factor = max(0.35, (MAX_ELO - winner_elo) / 800.0)
 
-    k_win = 48.0 * mult * climb_factor
-    raw_gain = max(12, round(k_win * (1.0 - expected_win)))
+    k_win = 56.0 * mult * climb_factor
+    raw_gain = max(16, round(k_win * (1.0 - expected_win)))
 
-    # Protect beginners at low Elo from harsh drops while keeping high-rank stakes real
-    rookie_shield = 0.45 if loser_elo < 400 else (0.75 if loser_elo < 1000 else 1.0)
-    k_loss = 34.0 * rookie_shield * (1.0 + (mult - 1.0) * 0.25)
-    raw_loss = max(4, round(k_loss * (1.0 - expected_win))) if loser_elo > 0 else 0
+    rookie_shield = 0.4 if loser_elo < 400 else (0.7 if loser_elo < 1000 else 1.0)
+    k_loss = 30.0 * rookie_shield * (1.0 + (mult - 1.0) * 0.2)
+    raw_loss = max(3, round(k_loss * (1.0 - expected_win))) if loser_elo > 0 else 0
 
     new_winner = min(MAX_ELO, winner_elo + raw_gain)
     new_loser = max(MIN_ELO, loser_elo - raw_loss)
     return new_winner - winner_elo, new_loser - loser_elo
-
-
-def _compute_solo_elo_delta(
-    current_elo: int, won: bool, difficulty_mult: float
-) -> int:
-    """
-    Solo vs. House Elo adjustment starting from 0 Elo:
-    - Winning hard modified solo games grants higher upward Elo.
-    - Losing deducts a smaller amount (floored at 0).
-    """
-    mult = max(0.85, min(2.35, difficulty_mult))
-    if won:
-        climb_factor = 1.2 if current_elo < 800 else (1.0 if current_elo < 3800 else max(0.25, (MAX_ELO - current_elo) / 1200.0))
-        gain = max(8, round(22.0 * mult * climb_factor))
-        return min(MAX_ELO, current_elo + gain) - current_elo
-
-    if current_elo <= 0:
-        return 0
-    rookie_shield = 0.5 if current_elo < 400 else 1.0
-    loss = max(3, round((14.0 * rookie_shield) / max(0.9, mult * 0.85)))
-    return max(MIN_ELO, current_elo - loss) - current_elo
 
 
 _LB_LINE_RE = re.compile(
@@ -291,21 +416,15 @@ def _parse_leaderboard_text(content: str) -> dict[int, PlayerStats]:
         if not line or line.startswith("#"):
             continue
         m = _LB_LINE_RE.match(line)
-        if not m:
+        if not m or not m.group("uid"):
             continue
-        uid_str = m.group("uid")
-        if not uid_str:
-            continue
-        uid = int(uid_str)
-        elo = max(MIN_ELO, min(MAX_ELO, int(m.group("elo"))))
-        wins = int(m.group("wins"))
-        losses = int(m.group("losses"))
+        uid = int(m.group("uid"))
         stats[uid] = PlayerStats(
             user_id=uid,
             display_label=f"<@{uid}>",
-            elo=elo,
-            wins=wins,
-            losses=losses,
+            elo=max(MIN_ELO, min(MAX_ELO, int(m.group("elo")))),
+            wins=int(m.group("wins")),
+            losses=int(m.group("losses")),
         )
     return stats
 
@@ -317,7 +436,7 @@ def _render_leaderboard_text(stats_map: dict[int, PlayerStats]) -> str:
     )
     lines = ["# Leaderboard"]
     if not ordered:
-        lines.append("*No matches recorded yet. Everyone starts at 0 elo — win games to climb to 5000!*")
+        lines.append("*No competitive matches recorded yet. Everyone starts at 0 elo — win 1v1s to climb to 5000!*")
         return "\n".join(lines)
 
     for entry in ordered[:45]:
@@ -356,8 +475,7 @@ async def _load_channel_leaderboard(
     try:
         async for msg in channel.history(limit=25, oldest_first=False):
             if "# Leaderboard" in msg.content or " elo " in msg.content.lower():
-                parsed = _parse_leaderboard_text(msg.content)
-                for uid, st in parsed.items():
+                for uid, st in _parse_leaderboard_text(msg.content).items():
                     if uid not in merged:
                         merged[uid] = st
                 if bot.user and msg.author.id == bot.user.id and target_msg is None:
@@ -381,55 +499,53 @@ def _get_player_stat_and_rank(
     return PlayerStats(user_id=user_id, display_label=f"<@{user_id}>", elo=STARTING_ELO), None
 
 
-async def record_match_outcome(
+async def record_competitive_outcome(
     bot: commands.Bot | None,
+    p1: discord.abc.User,
+    p2: discord.abc.User | None,
     winner: discord.abc.User | None,
     loser: discord.abc.User | None,
     difficulty_mult: float = 1.0,
-    solo_player: discord.abc.User | None = None,
-    solo_won: bool | None = None,
 ) -> str:
+    """
+    Solo matches (p2 is None) award or deduct 0 Elo.
+    Competitive 1v1 matches update Elo and apply anti-farming checks.
+    """
+    if p2 is None:
+        return "\n🎮 *Casual/Solo match — Elo only changes in competitive 1v1 matches.*"
+
+    if winner is None or loser is None or winner.id == loser.id:
+        return "\n🤝 *Draw — no Elo changed.*"
+
     if bot is None:
         return ""
 
     async with _LB_LOCK:
         channel, target_msg, stats_map = await _load_channel_leaderboard(bot)
-        summary_parts: list[str] = []
+        w_stat = stats_map.get(winner.id) or PlayerStats(winner.id, f"<@{winner.id}>", elo=STARTING_ELO)
+        l_stat = stats_map.get(loser.id) or PlayerStats(loser.id, f"<@{loser.id}>", elo=STARTING_ELO)
 
-        if winner is not None and loser is not None and winner.id != loser.id:
-            w_stat = stats_map.get(winner.id) or PlayerStats(winner.id, f"<@{winner.id}>", elo=STARTING_ELO)
-            l_stat = stats_map.get(loser.id) or PlayerStats(loser.id, f"<@{loser.id}>", elo=STARTING_ELO)
+        base_gain, base_loss = _compute_1v1_elo_deltas(w_stat.elo, l_stat.elo, difficulty_mult)
+        final_gain, farm_note = _FARM_TRACKER.apply_match_and_check_farm(
+            user_id=winner.id,
+            opponent_id=loser.id,
+            proposed_gain=base_gain,
+        )
+        # Also log match frequency for loser so two players trading rapid wins trigger detection
+        _FARM_TRACKER.apply_match_and_check_farm(
+            user_id=loser.id,
+            opponent_id=winner.id,
+            proposed_gain=0,
+        )
 
-            d_win, d_loss = _compute_1v1_elo_deltas(w_stat.elo, l_stat.elo, difficulty_mult)
-            w_stat.elo = max(MIN_ELO, min(MAX_ELO, w_stat.elo + d_win))
-            w_stat.wins += 1
+        w_stat.elo = max(MIN_ELO, min(MAX_ELO, w_stat.elo + final_gain))
+        w_stat.wins += 1
 
-            l_stat.elo = max(MIN_ELO, min(MAX_ELO, l_stat.elo + d_loss))
-            l_stat.losses += 1
+        l_stat.elo = max(MIN_ELO, min(MAX_ELO, l_stat.elo + base_loss))
+        l_stat.losses += 1
 
-            stats_map[winner.id] = w_stat
-            stats_map[loser.id] = l_stat
-
-            w_rank = _elo_to_rank(w_stat.elo)
-            l_rank = _elo_to_rank(l_stat.elo)
-            summary_parts.append(
-                f"📈 **Elo ({difficulty_mult:.2f}x):** {winner.mention} `+{d_win}` → **{w_stat.elo:,}** ({_rank_badge(w_rank)} {w_rank}) | "
-                f"{loser.mention} `{d_loss}` → **{l_stat.elo:,}** ({_rank_badge(l_rank)} {l_rank})"
-            )
-        elif solo_player is not None and solo_won is not None:
-            p_stat = stats_map.get(solo_player.id) or PlayerStats(solo_player.id, f"<@{solo_player.id}>", elo=STARTING_ELO)
-            delta = _compute_solo_elo_delta(p_stat.elo, solo_won, difficulty_mult)
-            p_stat.elo = max(MIN_ELO, min(MAX_ELO, p_stat.elo + delta))
-            if solo_won:
-                p_stat.wins += 1
-            else:
-                p_stat.losses += 1
-            stats_map[solo_player.id] = p_stat
-            sign = "+" if delta >= 0 else ""
-            p_rank = _elo_to_rank(p_stat.elo)
-            summary_parts.append(
-                f"📈 **Elo ({difficulty_mult:.2f}x):** {solo_player.mention} `{sign}{delta}` → **{p_stat.elo:,}** ({_rank_badge(p_rank)} {p_rank})"
-            )
+        stats_map[winner.id] = w_stat
+        stats_map[loser.id] = l_stat
 
         if channel is not None and stats_map:
             rendered = _render_leaderboard_text(stats_map)
@@ -441,26 +557,20 @@ async def record_match_outcome(
             except discord.HTTPException:
                 pass
 
-        return "\n".join(summary_parts)
+        gain_str = f"+{final_gain}" if final_gain >= 0 else str(final_gain)
+        w_rank = _elo_to_rank(w_stat.elo)
+        l_rank = _elo_to_rank(l_stat.elo)
+        extra = f"\n{farm_note}" if farm_note else ""
+        return (
+            f"\n📈 **Competitive Elo ({difficulty_mult:.2f}x):** "
+            f"{winner.mention} `{gain_str}` → **{w_stat.elo:,}** ({_rank_badge(w_rank)} {w_rank}) • "
+            f"{loser.mention} `{base_loss}` → **{l_stat.elo:,}** ({_rank_badge(l_rank)} {l_rank}){extra}"
+        )
 
 
 # ---------------------------------------------------------------------------
-# Game Rule Modifiers & Presets (Modifiable by Player 1 in the Menu)
+# Game Rule Modifiers & Presets
 # ---------------------------------------------------------------------------
-
-CONNECT_THEMES: dict[str, tuple[str, str, str]] = {
-    "classic": ("🔴", "🟡", "Red vs Yellow"),
-    "neon": ("🔵", "🟠", "Blue vs Orange"),
-    "toxic": ("🟣", "🟢", "Purple vs Green"),
-    "crimson": ("❤️", "💀", "Crimson vs Skull"),
-}
-
-TTT_THEMES: dict[str, tuple[str, str, str]] = {
-    "classic": ("X", "O", "Classic X / O"),
-    "duel": ("⚔️", "🛡️", "Sword vs Shield"),
-    "elements": ("🔥", "❄️", "Fire vs Ice"),
-}
-
 
 @dataclass
 class GameRules:
@@ -486,14 +596,13 @@ class GameRules:
     # Slots
     slots_reels: int = 3
     slots_mode: Literal["any", "line"] = "any"
-    # Poker (5-Card Draw)
+    # Poker
     poker_max_discards: int = 3
     poker_wild_deuces: bool = False
     # Coinflip
     cf_best_of: int = 1
 
     def cycle_preset(self) -> str:
-        """Cycles curated difficulty/size presets for the active game and returns preset label."""
         g = self.game_key
         if g == "connect4":
             presets = [
@@ -586,34 +695,33 @@ class GameRules:
         if g == "connect4":
             area_factor = (self.c4_rows * self.c4_cols) / 42.0
             target_factor = self.c4_target / 4.0
-            return round(max(0.85, min(2.25, 0.45 * area_factor + 0.55 * target_factor)), 2)
+            return round(max(0.9, min(2.3, 0.45 * area_factor + 0.55 * target_factor)), 2)
         if g == "tictactoe":
             size_factor = (self.ttt_size * self.ttt_size) / 9.0
             target_factor = self.ttt_target / 3.0
-            return round(max(0.9, min(1.95, 0.4 * size_factor + 0.6 * target_factor)), 2)
+            return round(max(0.95, min(2.0, 0.4 * size_factor + 0.6 * target_factor)), 2)
         if g == "blackjack":
             deck_bonus = 1.2 if self.bj_decks == 1 else (0.95 if self.bj_decks >= 8 else 1.0)
             target_bonus = 1.0 + max(0, self.bj_target - 21) * 0.045
-            return round(max(0.9, min(1.9, deck_bonus * target_bonus)), 2)
+            return round(max(0.95, min(2.0, deck_bonus * target_bonus)), 2)
         if g == "numberguess":
             optimal_tries = max(1.0, math.log2(max(2, self.ng_max)))
-            ratio = optimal_tries / max(1, self.ng_attempts)
-            return round(max(0.85, min(2.25, ratio)), 2)
+            return round(max(0.9, min(2.3, optimal_tries / max(1, self.ng_attempts))), 2)
         if g == "slots":
             reel_bonus = 1.0 + (self.slots_reels - 3) * 0.3
             mode_bonus = 1.4 if self.slots_mode == "line" else 1.0
-            return round(max(0.9, min(2.2, reel_bonus * mode_bonus)), 2)
+            return round(max(0.95, min(2.25, reel_bonus * mode_bonus)), 2)
         if g == "poker":
             discard_factor = 1.25 if self.poker_max_discards <= 1 else (0.95 if self.poker_max_discards >= 5 else 1.0)
             wild_factor = 1.15 if self.poker_wild_deuces else 1.0
-            return round(max(0.9, min(1.85, discard_factor * wild_factor)), 2)
+            return round(max(0.95, min(1.9, discard_factor * wild_factor)), 2)
         if g == "coinflip":
             return round(1.0 + (self.cf_best_of - 1) * 0.12, 2)
         return 1.0
 
     def difficulty_bar(self) -> str:
         mult = self.difficulty_multiplier()
-        filled = max(1, min(5, round((mult - 0.7) / 0.32)))
+        filled = max(1, min(5, round((mult - 0.75) / 0.3)))
         return "🟥" * filled + "⬛" * (5 - filled) + f" **`{mult:.2f}x`**"
 
     def summary_text(self) -> str:
@@ -621,19 +729,19 @@ class GameRules:
         g = self.game_key
         if g == "connect4":
             d1, d2, _ = CONNECT_THEMES.get(self.c4_theme, CONNECT_THEMES["classic"])
-            return f"**{tag}** • `{self.c4_rows}×{self.c4_cols}` grid • Connect **{self.c4_target}** • {d1} vs {d2}"
+            return f"**{tag}** • `{self.c4_rows}×{self.c4_cols}` • Connect **{self.c4_target}** • {d1} vs {d2}"
         if g == "tictactoe":
             m1, m2, _ = TTT_THEMES.get(self.ttt_theme, TTT_THEMES["classic"])
-            return f"**{tag}** • `{self.ttt_size}×{self.ttt_size}` grid • **{self.ttt_target}** in a row • `{m1}` vs `{m2}`"
+            return f"**{tag}** • `{self.ttt_size}×{self.ttt_size}` • **{self.ttt_target}** in a row • `{m1}` vs `{m2}`"
         if g == "blackjack":
-            return f"**{tag}** • Target `{self.bj_target}` • Dealer stands `{self.bj_dealer_stand}` • `{self.bj_decks}` deck(s)"
+            return f"**{tag}** • Target `{self.bj_target}` • Dealer `{self.bj_dealer_stand}` • `{self.bj_decks}` deck(s)"
         if g == "numberguess":
-            return f"**{tag}** • Range `1–{self.ng_max:,}` • `{self.ng_attempts}` max guesses"
+            return f"**{tag}** • `1–{self.ng_max:,}` • `{self.ng_attempts}` guesses"
         if g == "slots":
-            mode_label = "Full Line Match" if self.slots_mode == "line" else "2+ Matching Symbols"
+            mode_label = "Full Line" if self.slots_mode == "line" else "2+ Match"
             return f"**{tag}** • `{self.slots_reels}` reels • `{mode_label}`"
         if g == "poker":
-            wild = "Deuces Wild" if self.poker_wild_deuces else "Standard Deck"
+            wild = "Deuces Wild" if self.poker_wild_deuces else "Standard"
             return f"**{tag}** • Max `{self.poker_max_discards}` discards • `{wild}`"
         if g == "coinflip":
             return f"**{tag}** • Best of `{self.cf_best_of}`"
@@ -649,52 +757,40 @@ class RuleModifierModal(discord.ui.Modal):
 
         if game_key == "connect4":
             self.f1 = discord.ui.TextInput(label="Rows (4–12)", default=str(r.c4_rows), max_length=2)
-            self.f2 = discord.ui.TextInput(label="Columns / Slots Wide (4–14)", default=str(r.c4_cols), max_length=2)
-            self.f3 = discord.ui.TextInput(label="Tokens in a Row to Win (3–10)", default=str(r.c4_target), max_length=2)
-            self.f4 = discord.ui.TextInput(
-                label="Disc Theme: classic, neon, toxic, crimson",
-                default=r.c4_theme,
-                max_length=12,
-            )
-            self.add_item(self.f1)
-            self.add_item(self.f2)
-            self.add_item(self.f3)
-            self.add_item(self.f4)
+            self.f2 = discord.ui.TextInput(label="Columns (4–14)", default=str(r.c4_cols), max_length=2)
+            self.f3 = discord.ui.TextInput(label="In-a-Row to Win (3–10)", default=str(r.c4_target), max_length=2)
+            self.f4 = discord.ui.TextInput(label="Theme: classic, neon, toxic, crimson", default=r.c4_theme, max_length=12)
+            for item in (self.f1, self.f2, self.f3, self.f4):
+                self.add_item(item)
         elif game_key == "tictactoe":
-            self.f1 = discord.ui.TextInput(label="Grid Size (3 to 5 for 3x3–5x5)", default=str(r.ttt_size), max_length=1)
-            self.f2 = discord.ui.TextInput(label="In-a-Row Needed to Win (3–5)", default=str(r.ttt_target), max_length=1)
-            self.f3 = discord.ui.TextInput(
-                label="Mark Theme: classic, duel, elements",
-                default=r.ttt_theme,
-                max_length=12,
-            )
-            self.add_item(self.f1)
-            self.add_item(self.f2)
-            self.add_item(self.f3)
+            self.f1 = discord.ui.TextInput(label="Grid Size (3 to 5)", default=str(r.ttt_size), max_length=1)
+            self.f2 = discord.ui.TextInput(label="In-a-Row Needed (3–5)", default=str(r.ttt_target), max_length=1)
+            self.f3 = discord.ui.TextInput(label="Theme: classic, duel, elements", default=r.ttt_theme, max_length=12)
+            for item in (self.f1, self.f2, self.f3):
+                self.add_item(item)
         elif game_key == "blackjack":
-            self.f1 = discord.ui.TextInput(label="Target Score (15–31, default 21)", default=str(r.bj_target), max_length=2)
-            self.f2 = discord.ui.TextInput(label="Dealer Stands On (12–25, default 17)", default=str(r.bj_dealer_stand), max_length=2)
-            self.f3 = discord.ui.TextInput(label="Number of Decks (1–8, default 6)", default=str(r.bj_decks), max_length=1)
-            self.add_item(self.f1)
-            self.add_item(self.f2)
-            self.add_item(self.f3)
+            self.f1 = discord.ui.TextInput(label="Target Score (15–31)", default=str(r.bj_target), max_length=2)
+            self.f2 = discord.ui.TextInput(label="Dealer Stands On (12–25)", default=str(r.bj_dealer_stand), max_length=2)
+            self.f3 = discord.ui.TextInput(label="Number of Decks (1–8)", default=str(r.bj_decks), max_length=1)
+            for item in (self.f1, self.f2, self.f3):
+                self.add_item(item)
         elif game_key == "numberguess":
-            self.f1 = discord.ui.TextInput(label="Max Number (10–10000, default 100)", default=str(r.ng_max), max_length=5)
-            self.f2 = discord.ui.TextInput(label="Max Guesses Allowed (3–20, default 7)", default=str(r.ng_attempts), max_length=2)
-            self.add_item(self.f1)
-            self.add_item(self.f2)
+            self.f1 = discord.ui.TextInput(label="Max Number (10–10000)", default=str(r.ng_max), max_length=5)
+            self.f2 = discord.ui.TextInput(label="Max Guesses (3–20)", default=str(r.ng_attempts), max_length=2)
+            for item in (self.f1, self.f2):
+                self.add_item(item)
         elif game_key == "slots":
-            self.f1 = discord.ui.TextInput(label="Number of Reels (3–5, default 3)", default=str(r.slots_reels), max_length=1)
-            self.f2 = discord.ui.TextInput(label="Win Mode: 'any' (2+) or 'line' (all match)", default=r.slots_mode, max_length=10)
-            self.add_item(self.f1)
-            self.add_item(self.f2)
+            self.f1 = discord.ui.TextInput(label="Reels (3–5)", default=str(r.slots_reels), max_length=1)
+            self.f2 = discord.ui.TextInput(label="Mode: 'any' or 'line'", default=r.slots_mode, max_length=10)
+            for item in (self.f1, self.f2):
+                self.add_item(item)
         elif game_key == "poker":
-            self.f1 = discord.ui.TextInput(label="Max Discards Allowed (0–5, default 3)", default=str(r.poker_max_discards), max_length=1)
+            self.f1 = discord.ui.TextInput(label="Max Discards (0–5)", default=str(r.poker_max_discards), max_length=1)
             self.f2 = discord.ui.TextInput(label="Wild Deuces? ('yes' or 'no')", default="yes" if r.poker_wild_deuces else "no", max_length=5)
-            self.add_item(self.f1)
-            self.add_item(self.f2)
+            for item in (self.f1, self.f2):
+                self.add_item(item)
         elif game_key == "coinflip":
-            self.f1 = discord.ui.TextInput(label="Best-of Rounds (1, 3, 5, 7, or 9)", default=str(r.cf_best_of), max_length=1)
+            self.f1 = discord.ui.TextInput(label="Best-of (1, 3, 5, 7, or 9)", default=str(r.cf_best_of), max_length=1)
             self.add_item(self.f1)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -705,61 +801,50 @@ class RuleModifierModal(discord.ui.Modal):
         r = GameRules(game_key=self.game_key, modified=True)
         try:
             if self.game_key == "connect4":
-                rows = int(self.f1.value.strip())
-                cols = int(self.f2.value.strip())
-                target = int(self.f3.value.strip())
+                rows, cols, target = int(self.f1.value.strip()), int(self.f2.value.strip()), int(self.f3.value.strip())
                 theme = self.f4.value.strip().lower()
                 if not (4 <= rows <= 12 and 4 <= cols <= 14):
                     raise ValueError("Rows must be `4–12` and Columns `4–14`.")
-                max_possible = max(rows, cols)
-                if not (3 <= target <= min(10, max_possible)):
-                    raise ValueError(f"Tokens in a row must be between `3` and `{min(10, max_possible)}`.")
+                max_t = min(10, max(rows, cols))
+                if not (3 <= target <= max_t):
+                    raise ValueError(f"Target must be `3–{max_t}`.")
                 if theme not in CONNECT_THEMES:
                     raise ValueError(f"Theme must be one of: `{', '.join(CONNECT_THEMES)}`.")
                 r.c4_rows, r.c4_cols, r.c4_target, r.c4_theme = rows, cols, target, theme
-
             elif self.game_key == "tictactoe":
-                size = int(self.f1.value.strip())
-                target = int(self.f2.value.strip())
+                size, target = int(self.f1.value.strip()), int(self.f2.value.strip())
                 theme = self.f3.value.strip().lower()
                 if not (3 <= size <= 5):
                     raise ValueError("Grid size must be `3`, `4`, or `5`.")
                 if not (3 <= target <= size):
-                    raise ValueError(f"In-a-row target must be between `3` and `{size}`.")
+                    raise ValueError(f"Target must be `3–{size}`.")
                 if theme not in TTT_THEMES:
                     raise ValueError(f"Theme must be one of: `{', '.join(TTT_THEMES)}`.")
                 r.ttt_size, r.ttt_target, r.ttt_theme = size, target, theme
-
             elif self.game_key == "blackjack":
-                target = int(self.f1.value.strip())
-                stand = int(self.f2.value.strip())
-                decks = int(self.f3.value.strip())
+                target, stand, decks = int(self.f1.value.strip()), int(self.f2.value.strip()), int(self.f3.value.strip())
                 if not (15 <= target <= 31):
-                    raise ValueError("Target score must be `15–31`.")
+                    raise ValueError("Target must be `15–31`.")
                 if not (12 <= stand <= target - 1):
-                    raise ValueError(f"Dealer stand must be between `12` and `{target - 1}`.")
+                    raise ValueError(f"Dealer stand must be `12–{target - 1}`.")
                 if not (1 <= decks <= 8):
                     raise ValueError("Decks must be `1–8`.")
                 r.bj_target, r.bj_dealer_stand, r.bj_decks = target, stand, decks
-
             elif self.game_key == "numberguess":
-                ng_max = int(self.f1.value.strip())
-                attempts = int(self.f2.value.strip())
+                ng_max, attempts = int(self.f1.value.strip()), int(self.f2.value.strip())
                 if not (10 <= ng_max <= 10000):
                     raise ValueError("Max number must be `10–10000`.")
                 if not (3 <= attempts <= 20):
                     raise ValueError("Attempts must be `3–20`.")
                 r.ng_max, r.ng_attempts = ng_max, attempts
-
             elif self.game_key == "slots":
                 reels = int(self.f1.value.strip())
                 mode = self.f2.value.strip().lower()
                 if not (3 <= reels <= 5):
                     raise ValueError("Reels must be `3–5`.")
                 if mode not in {"any", "line"}:
-                    raise ValueError("Win mode must be `any` or `line`.")
+                    raise ValueError("Mode must be `any` or `line`.")
                 r.slots_reels, r.slots_mode = reels, mode  # type: ignore[assignment]
-
             elif self.game_key == "poker":
                 disc = int(self.f1.value.strip())
                 wild_raw = self.f2.value.strip().lower()
@@ -769,13 +854,11 @@ class RuleModifierModal(discord.ui.Modal):
                     raise ValueError("Wild deuces must be `yes` or `no`.")
                 r.poker_max_discards = disc
                 r.poker_wild_deuces = wild_raw in {"yes", "true", "on"}
-
             elif self.game_key == "coinflip":
                 bo = int(self.f1.value.strip())
                 if bo not in {1, 3, 5, 7, 9}:
-                    raise ValueError("Best-of rounds must be `1`, `3`, `5`, `7`, or `9`.")
+                    raise ValueError("Best-of must be `1`, `3`, `5`, `7`, or `9`.")
                 r.cf_best_of = bo
-
         except ValueError as exc:
             await _safe_send_ephemeral(interaction, f"Invalid setting: {exc}")
             return
@@ -786,7 +869,7 @@ class RuleModifierModal(discord.ui.Modal):
 
 
 # ---------------------------------------------------------------------------
-# Base Minigame View (Timeout + Rematch + Menu Return)
+# Base Minigame View (10-Min Inactivity Win for Non-Active Side)
 # ---------------------------------------------------------------------------
 
 class BaseMinigameView(discord.ui.View):
@@ -796,21 +879,88 @@ class BaseMinigameView(discord.ui.View):
         p1: discord.abc.User,
         p2: discord.abc.User | None,
         rules: GameRules,
-        timeout: float = 360,
     ):
-        super().__init__(timeout=timeout)
+        super().__init__(timeout=INACTIVITY_TIMEOUT_SECONDS)
         self.bot = bot
         self.p1 = p1
         self.p2 = p2
         self.rules = rules
         self.message: discord.Message | None = None
+        self.finished = False
+        self._inactivity_task: asyncio.Task | None = None
+        self._reset_inactivity_timer()
 
-    def _disable_game_buttons(self):
+    def _current_active_user_id(self) -> int | None:
+        """Override in turn-based views to return whose turn it currently is."""
+        return self.p1.id
+
+    def _reset_inactivity_timer(self) -> None:
+        if self._inactivity_task and not self._inactivity_task.done():
+            self._inactivity_task.cancel()
+        if not self.finished:
+            self._inactivity_task = asyncio.create_task(self._watch_inactivity())
+
+    def _stop_inactivity_timer(self) -> None:
+        if self._inactivity_task and not self._inactivity_task.done():
+            self._inactivity_task.cancel()
+
+    async def _watch_inactivity(self) -> None:
+        try:
+            await asyncio.sleep(INACTIVITY_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            return
+
+        if self.finished:
+            return
+        self.finished = True
+        self.stop()
+
+        active_uid = self._current_active_user_id()
+        if self.p2 is not None:
+            # Side whose turn it was NOT on wins
+            if active_uid == self.p1.id:
+                winner, loser = self.p2, self.p1
+            else:
+                winner, loser = self.p1, self.p2
+            elo_note = await record_competitive_outcome(
+                self.bot,
+                p1=self.p1,
+                p2=self.p2,
+                winner=winner,
+                loser=loser,
+                difficulty_mult=self.rules.difficulty_multiplier(),
+            )
+            msg_text = (
+                f"⏱️ **10-Minute Inactivity Win!** {loser.mention} took too long on their turn.\n"
+                f"🏆 **{winner.mention}** wins by inactivity!{elo_note}"
+            )
+        else:
+            # Solo game: if inactive on P1's turn, P1 forfeits by inactivity (0 Elo change)
+            msg_text = (
+                f"⏱️ **Match Timed Out (10m Inactivity).** {self.p1.mention} did not act in time."
+                f"\n🎮 *Solo match — 0 Elo changed.*"
+            )
+
+        for child in self.children:
+            if isinstance(child, (discord.ui.Button, discord.ui.Select)):
+                child.disabled = True
+
+        if self.message is not None:
+            try:
+                await self.message.edit(
+                    embed=make_embed("⏱️ Match Ended — Inactivity", msg_text, XM_WARNING),
+                    view=self,
+                )
+            except discord.HTTPException:
+                pass
+
+    def _disable_game_buttons(self) -> None:
         for child in self.children:
             if isinstance(child, discord.ui.Button) and child.custom_id not in {"mg_rematch", "mg_menu"}:
                 child.disabled = True
 
-    def _attach_postgame_controls(self, row: int = 4):
+    def _attach_postgame_controls(self, row: int = 1) -> None:
+        self._stop_inactivity_timer()
         self._disable_game_buttons()
         rematch = discord.ui.Button(
             label="Play Again",
@@ -832,41 +982,34 @@ class BaseMinigameView(discord.ui.View):
         back.callback = self._on_menu
         self.add_item(back)
 
-    async def _on_rematch(self, interaction: discord.Interaction):
+    async def _on_rematch(self, interaction: discord.Interaction) -> None:
         allowed = {self.p1.id} | ({self.p2.id} if self.p2 else set())
         if interaction.user.id not in allowed:
             await _safe_send_ephemeral(interaction, "Only players from this match can start a rematch.")
             return
+        self._stop_inactivity_timer()
         self.stop()
         await _launch_game_on_message(interaction, self.bot, self.p1, self.p2, self.rules)
 
-    async def _on_menu(self, interaction: discord.Interaction):
+    async def _on_menu(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.p1.id:
             await _safe_send_ephemeral(interaction, f"Only Player 1 ({self.p1.mention}) can return to the menu.")
             return
+        self._stop_inactivity_timer()
         self.stop()
         _, _, stats_map = await _load_channel_leaderboard(self.bot)
         lobby = MinigameLobbyView(bot=self.bot, p1=self.p1, p2=self.p2, stats_cache=stats_map)
         await interaction.response.edit_message(embed=lobby.build_embed(), view=lobby)
         lobby.message = interaction.message
 
-    async def on_timeout(self):
-        for child in self.children:
-            if isinstance(child, (discord.ui.Button, discord.ui.Select)):
-                child.disabled = True
-        if self.message is not None:
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
+    async def on_timeout(self) -> None:
+        if not self.finished:
+            await self._watch_inactivity()
 
 
 # ---------------------------------------------------------------------------
-# 1. Connect 4 (Modifiable Rows, Columns, Tokens in a Row, & Disc Theme)
+# 1. Connect 4
 # ---------------------------------------------------------------------------
-
-COL_ICONS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟", "🇦", "🇧", "🇨", "🇩"]
-
 
 class ConnectColumnButton(discord.ui.Button["ConnectGameView"]):
     def __init__(self, col: int):
@@ -898,19 +1041,25 @@ class ConnectColumnButton(discord.ui.Button["ConnectGameView"]):
         if view.grid[0][self.col] is not None:
             self.disabled = True
 
+        ctrl_row = (view.cols - 1) // 5 + 1
+
         if view.check_connect(landed_row, self.col, view.current_disc):
             view.finished = True
             winner = view.current_player
             loser = view.p2 if winner.id == view.p1.id else view.p1
-            elo_note = await record_match_outcome(
-                view.bot, winner=winner, loser=loser, difficulty_mult=view.rules.difficulty_multiplier()
+            elo_note = await record_competitive_outcome(
+                view.bot,
+                p1=view.p1,
+                p2=view.p2,
+                winner=winner,
+                loser=loser,
+                difficulty_mult=view.rules.difficulty_multiplier(),
             )
-            view._attach_postgame_controls(row=(view.cols - 1) // 5 + 1)
+            view._attach_postgame_controls(row=ctrl_row)
             await interaction.response.edit_message(
                 embed=make_embed(
-                    f"{view.disc1} Connect {view.target} — Winner!",
-                    f"🏆 {winner.mention} ({view.current_disc}) connected **{view.target}** in a row!\n"
-                    f"{elo_note}\n\n{view.render_grid()}",
+                    f"{view.disc1} Connect {view.target} — Victory!",
+                    f"🏆 **{winner.mention}** ({view.current_disc}) connected **{view.target}** in a row!{elo_note}\n\n{view.render_grid()}",
                     XM_SUCCESS,
                 ),
                 view=view,
@@ -919,7 +1068,7 @@ class ConnectColumnButton(discord.ui.Button["ConnectGameView"]):
 
         if all(view.grid[0][c] is not None for c in range(view.cols)):
             view.finished = True
-            view._attach_postgame_controls(row=(view.cols - 1) // 5 + 1)
+            view._attach_postgame_controls(row=ctrl_row)
             await interaction.response.edit_message(
                 embed=make_embed(
                     f"{view.disc1} Connect {view.target} — Draw",
@@ -931,12 +1080,12 @@ class ConnectColumnButton(discord.ui.Button["ConnectGameView"]):
             return
 
         view.p1_turn = not view.p1_turn
+        view._reset_inactivity_timer()
         await interaction.response.edit_message(embed=view.build_embed(), view=view)
 
 
 class ConnectGameView(BaseMinigameView):
     def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User, rules: GameRules):
-        super().__init__(bot, p1, p2, rules, timeout=900)
         self.p2: discord.abc.User = p2
         self.rows = rules.c4_rows
         self.cols = rules.c4_cols
@@ -944,8 +1093,8 @@ class ConnectGameView(BaseMinigameView):
         self.disc1, self.disc2, _ = CONNECT_THEMES.get(rules.c4_theme, CONNECT_THEMES["classic"])
         self.grid: list[list[str | None]] = [[None for _ in range(self.cols)] for _ in range(self.rows)]
         self.p1_turn = True
-        self.finished = False
         self.last_drop: tuple[int, int] | None = None
+        super().__init__(bot, p1, p2, rules)
 
         for c in range(self.cols):
             self.add_item(ConnectColumnButton(c))
@@ -959,6 +1108,9 @@ class ConnectGameView(BaseMinigameView):
         forfeit_btn.callback = self._on_forfeit
         self.add_item(forfeit_btn)
 
+    def _current_active_user_id(self) -> int | None:
+        return self.p1.id if self.p1_turn else self.p2.id
+
     async def _on_forfeit(self, interaction: discord.Interaction):
         if self.finished:
             await _safe_send_ephemeral(interaction, "This match is already over.")
@@ -969,14 +1121,19 @@ class ConnectGameView(BaseMinigameView):
         self.finished = True
         loser = interaction.user
         winner = self.p2 if loser.id == self.p1.id else self.p1
-        elo_note = await record_match_outcome(
-            self.bot, winner=winner, loser=loser, difficulty_mult=self.rules.difficulty_multiplier()
+        elo_note = await record_competitive_outcome(
+            self.bot,
+            p1=self.p1,
+            p2=self.p2,
+            winner=winner,
+            loser=loser,
+            difficulty_mult=self.rules.difficulty_multiplier(),
         )
         self._attach_postgame_controls(row=(self.cols - 1) // 5 + 1)
         await interaction.response.edit_message(
             embed=make_embed(
                 f"{self.disc1} Connect {self.target} — Forfeit",
-                f"🏳️ {loser.mention} forfeited. 🏆 **{winner.mention}** wins!\n{elo_note}\n\n{self.render_grid()}",
+                f"🏳️ {loser.mention} forfeited. 🏆 **{winner.mention}** wins!{elo_note}\n\n{self.render_grid()}",
                 XM_WARNING,
             ),
             view=self,
@@ -1024,16 +1181,16 @@ class ConnectGameView(BaseMinigameView):
     def build_embed(self) -> discord.Embed:
         return make_embed(
             f"{self.disc1} Connect {self.target} ({self.rows}×{self.cols})",
-            f"**Player 1 ({self.disc1}):** {self.p1.mention} | **Player 2 ({self.disc2}):** {self.p2.mention}\n"
-            f"**Rules:** {self.rules.summary_text()}\n"
-            f"**Turn:** {self.current_player.mention} ({self.current_disc})\n\n"
+            f"**P1 ({self.disc1}):** {self.p1.mention} • **P2 ({self.disc2}):** {self.p2.mention}\n"
+            f"**Rules:** {self.rules.summary_text()} • **Multiplier:** `{self.rules.difficulty_multiplier():.2f}x`\n"
+            f"**Turn:** {self.current_player.mention} ({self.current_disc}) • *10m inactivity limit*\n\n"
             f"{self.render_grid()}",
             XM_PRIMARY,
         )
 
 
 # ---------------------------------------------------------------------------
-# 2. Tic-Tac-Toe (Modifiable 3x3 to 5x5 Grid, In-a-Row Target, & Mark Theme)
+# 2. Tic-Tac-Toe
 # ---------------------------------------------------------------------------
 
 class TTTCellButton(discord.ui.Button["TicTacToeView"]):
@@ -1061,25 +1218,30 @@ class TTTCellButton(discord.ui.Button["TicTacToeView"]):
         self.disabled = True
         self.style = discord.ButtonStyle.danger if view.p1_turn else discord.ButtonStyle.primary
 
+        ctrl_row = 4 if view.size == 5 else view.size
+
         if view.check_winner(self.r, self.c, mark):
             view.finished = True
             winner = view.p1 if view.p1_turn else view.p2
             loser = view.p2 if view.p1_turn else view.p1
-            elo_note = await record_match_outcome(
-                view.bot, winner=winner, loser=loser, difficulty_mult=view.rules.difficulty_multiplier()
+            elo_note = await record_competitive_outcome(
+                view.bot,
+                p1=view.p1,
+                p2=view.p2,
+                winner=winner,
+                loser=loser,
+                difficulty_mult=view.rules.difficulty_multiplier(),
             )
             if view.size == 5:
                 for item in list(view.children):
                     if isinstance(item, discord.ui.Button) and item.row == 4:
                         view.remove_item(item)
-                view._attach_postgame_controls(row=4)
-            else:
-                view._attach_postgame_controls(row=view.size)
+            view._attach_postgame_controls(row=ctrl_row)
 
             await interaction.response.edit_message(
                 embed=make_embed(
                     "⭕ Tic-Tac-Toe — Winner!",
-                    f"🏆 **{winner.mention} (`{mark}`)** connected **{view.target}** in a row!\n{elo_note}",
+                    f"🏆 **{winner.mention} (`{mark}`)** connected **{view.target}** in a row!{elo_note}",
                     XM_SUCCESS,
                 ),
                 view=view,
@@ -1092,33 +1254,34 @@ class TTTCellButton(discord.ui.Button["TicTacToeView"]):
                 for item in list(view.children):
                     if isinstance(item, discord.ui.Button) and item.row == 4:
                         view.remove_item(item)
-                view._attach_postgame_controls(row=4)
-            else:
-                view._attach_postgame_controls(row=view.size)
+            view._attach_postgame_controls(row=ctrl_row)
             await interaction.response.edit_message(
-                embed=make_embed("⭕ Tic-Tac-Toe — Draw", "🤝 Board full with no winner.", XM_WARNING),
+                embed=make_embed("⭕ Tic-Tac-Toe — Draw", "🤝 Board full with no winner. No Elo changed.", XM_WARNING),
                 view=view,
             )
             return
 
         view.p1_turn = not view.p1_turn
+        view._reset_inactivity_timer()
         await interaction.response.edit_message(embed=view.build_embed(), view=view)
 
 
 class TicTacToeView(BaseMinigameView):
     def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User, rules: GameRules):
-        super().__init__(bot, p1, p2, rules, timeout=360)
         self.p2: discord.abc.User = p2
         self.size = rules.ttt_size
         self.target = rules.ttt_target
         self.mark1, self.mark2, _ = TTT_THEMES.get(rules.ttt_theme, TTT_THEMES["classic"])
         self.board: list[list[str | None]] = [[None for _ in range(self.size)] for _ in range(self.size)]
         self.p1_turn = True
-        self.finished = False
+        super().__init__(bot, p1, p2, rules)
 
         for r in range(self.size):
             for c in range(self.size):
                 self.add_item(TTTCellButton(r, c))
+
+    def _current_active_user_id(self) -> int | None:
+        return self.p1.id if self.p1_turn else self.p2.id
 
     @property
     def current_player(self) -> discord.abc.User:
@@ -1141,21 +1304,16 @@ class TicTacToeView(BaseMinigameView):
         mark = self.mark1 if self.p1_turn else self.mark2
         return make_embed(
             f"⭕ Tic-Tac-Toe ({self.size}×{self.size})",
-            f"**Player 1 (`{self.mark1}`):** {self.p1.mention}\n"
-            f"**Player 2 (`{self.mark2}`):** {self.p2.mention}\n"
+            f"**P1 (`{self.mark1}`):** {self.p1.mention} • **P2 (`{self.mark2}`):** {self.p2.mention}\n"
             f"**Rules:** {self.rules.summary_text()}\n"
-            f"**Turn:** {self.current_player.mention} (`{mark}`)",
+            f"**Turn:** {self.current_player.mention} (`{mark}`) • *10m inactivity limit*",
             XM_PRIMARY,
         )
 
 
 # ---------------------------------------------------------------------------
-# 3. Blackjack (Modifiable Target Score, Dealer Stand Limit, Deck Count)
+# 3. Blackjack
 # ---------------------------------------------------------------------------
-
-SUITS = ["♠", "♥", "♦", "♣"]
-RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
-
 
 def _new_shoe(decks: int = 6) -> list[str]:
     shoe = [f"{r}{s}" for _ in range(decks) for s in SUITS for r in RANKS]
@@ -1178,13 +1336,11 @@ def _score_hand(hand: list[str], target_limit: int = 21) -> tuple[int, bool]:
     while total > target_limit and aces > 0:
         total -= 10
         aces -= 1
-    is_soft = aces > 0 and total <= target_limit
-    return total, is_soft
+    return total, (aces > 0 and total <= target_limit)
 
 
 class BlackjackView(BaseMinigameView):
     def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
-        super().__init__(bot, p1, p2, rules, timeout=300)
         self.target = rules.bj_target
         self.dealer_stand = rules.bj_dealer_stand
         self.shoe = _new_shoe(rules.bj_decks)
@@ -1199,15 +1355,17 @@ class BlackjackView(BaseMinigameView):
 
         self.dealer_hand = [self._draw(), self._draw()] if not p2 else []
         self.turn_user_id: int | None = p1.id
-        self.finished = False
         self.summary = ""
         self.winner_user: discord.abc.User | None = None
         self.loser_user: discord.abc.User | None = None
-        self.solo_won: bool | None = None
+        super().__init__(bot, p1, p2, rules)
 
         if _score_hand(self.p1_hand, self.target)[0] >= self.target:
             self._finish_player_turn("p1")
         self._sync_button_states()
+
+    def _current_active_user_id(self) -> int | None:
+        return self.turn_user_id
 
     def _draw(self) -> str:
         if not self.shoe:
@@ -1227,29 +1385,25 @@ class BlackjackView(BaseMinigameView):
             suffix += " [2x]"
         return " ".join(f"`{c}`" for c in hand) + suffix
 
-    def _resolve_match(self):
+    def _resolve_match(self) -> None:
         if self.p2 is None:
             while _score_hand(self.dealer_hand, self.target)[0] < self.dealer_stand:
                 self.dealer_hand.append(self._draw())
             t1, _ = _score_hand(self.p1_hand, self.target)
             td, _ = _score_hand(self.dealer_hand, self.target)
             if t1 > self.target:
-                self.summary = f"💥 {self.p1.mention} busted with `{t1}` (limit `{self.target}`). Dealer wins with `{td}`."
-                self.solo_won = False
+                self.summary = f"💥 {self.p1.mention} busted (`{t1}` > `{self.target}`). Dealer has `{td}`."
             elif td > self.target or t1 > td:
-                self.summary = f"🏆 **{self.p1.mention} wins!** (`{t1}` vs Dealer `{td}`)"
-                self.solo_won = True
+                self.summary = f"🏆 **{self.p1.mention} beats Dealer!** (`{t1}` vs `{td}`)"
             elif td > t1:
                 self.summary = f"Dealer wins (`{td}` vs `{t1}`)."
-                self.solo_won = False
             else:
                 self.summary = f"🤝 **Push (Tie)** at `{t1}`."
-                self.solo_won = None
         else:
             t1, _ = _score_hand(self.p1_hand, self.target)
             t2, _ = _score_hand(self.p2_hand, self.target)
             if t1 > self.target and t2 > self.target:
-                self.summary = f"💥 Both players busted (`{t1}` & `{t2}`). No winner."
+                self.summary = f"💥 Both busted (`{t1}` & `{t2}`). Draw!"
             elif t1 > self.target:
                 self.summary = f"🏆 **{self.p2.mention} wins!** {self.p1.mention} busted (`{t1}` vs `{t2}`)."
                 self.winner_user, self.loser_user = self.p2, self.p1
@@ -1263,34 +1417,28 @@ class BlackjackView(BaseMinigameView):
                 self.summary = f"🏆 **{self.p2.mention} wins!** (`{t2}` vs `{t1}`)"
                 self.winner_user, self.loser_user = self.p2, self.p1
             else:
-                self.summary = f"🤝 **Tie game!** Both finished with `{t1}`."
+                self.summary = f"🤝 **Tie game!** Both at `{t1}`."
 
         self.turn_user_id = None
         self.finished = True
         self._attach_postgame_controls(row=1)
 
-    async def _finalize_and_edit(self, interaction: discord.Interaction):
+    async def _finalize_and_edit(self, interaction: discord.Interaction) -> None:
         elo_note = ""
         if self.finished:
-            if self.p2 is not None and self.winner_user and self.loser_user:
-                elo_note = "\n" + await record_match_outcome(
-                    self.bot,
-                    winner=self.winner_user,
-                    loser=self.loser_user,
-                    difficulty_mult=self.rules.difficulty_multiplier(),
-                )
-            elif self.p2 is None and self.solo_won is not None:
-                elo_note = "\n" + await record_match_outcome(
-                    self.bot,
-                    winner=None,
-                    loser=None,
-                    difficulty_mult=self.rules.difficulty_multiplier(),
-                    solo_player=self.p1,
-                    solo_won=self.solo_won,
-                )
+            elo_note = await record_competitive_outcome(
+                self.bot,
+                p1=self.p1,
+                p2=self.p2,
+                winner=self.winner_user,
+                loser=self.loser_user,
+                difficulty_mult=self.rules.difficulty_multiplier(),
+            )
+        else:
+            self._reset_inactivity_timer()
         await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
 
-    def _finish_player_turn(self, which: Literal["p1", "p2"]):
+    def _finish_player_turn(self, which: Literal["p1", "p2"]) -> None:
         if which == "p1":
             self.p1_done = True
             if self.p2 is not None:
@@ -1314,7 +1462,7 @@ class BlackjackView(BaseMinigameView):
             return _score_hand(self.p2_hand, self.target)[0] in {9, 10, 11}
         return False
 
-    def _sync_button_states(self):
+    def _sync_button_states(self) -> None:
         can_dbl = self._can_double_current()
         for child in self.children:
             if isinstance(child, discord.ui.Button) and child.custom_id not in {"mg_rematch", "mg_menu"}:
@@ -1351,7 +1499,7 @@ class BlackjackView(BaseMinigameView):
             )
         return make_embed(
             f"🃏 Blackjack (Target {self.target})",
-            f"**Rules:** {self.rules.summary_text()}\n\n{body}\n\n**Active Turn:** <@{self.turn_user_id}>",
+            f"**Rules:** {self.rules.summary_text()}\n\n{body}\n\n**Turn:** <@{self.turn_user_id}> • *10m inactivity limit*",
             XM_PRIMARY,
         )
 
@@ -1398,7 +1546,7 @@ class BlackjackView(BaseMinigameView):
             await _safe_send_ephemeral(interaction, f"Wait for <@{self.turn_user_id}>'s turn.")
             return
         if not self._can_double_current():
-            await _safe_send_ephemeral(interaction, "Double Down is only available on 9–11 with 2 cards.")
+            await _safe_send_ephemeral(interaction, "Double Down is available on 9–11 with 2 cards.")
             return
 
         if self.turn_user_id == self.p1.id:
@@ -1413,17 +1561,42 @@ class BlackjackView(BaseMinigameView):
         self._sync_button_states()
         await self._finalize_and_edit(interaction)
 
+    @discord.ui.button(label="Surrender", emoji="🏳️", style=discord.ButtonStyle.danger, custom_id="bj_surrender", row=0)
+    async def surrender_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished or self.turn_user_id is None:
+            await _safe_send_ephemeral(interaction, "This hand is over.")
+            return
+        if interaction.user.id != self.turn_user_id:
+            await _safe_send_ephemeral(interaction, f"Wait for <@{self.turn_user_id}>'s turn.")
+            return
+
+        if self.p2 is None:
+            self.summary = f"🏳️ {self.p1.mention} surrendered the hand."
+            self.turn_user_id = None
+            self.finished = True
+            self._attach_postgame_controls(row=1)
+        else:
+            loser = self.p1 if self.turn_user_id == self.p1.id else self.p2
+            winner = self.p2 if loser.id == self.p1.id else self.p1
+            self.winner_user, self.loser_user = winner, loser
+            self.summary = f"🏳️ {loser.mention} surrendered. 🏆 **{winner.mention} wins!**"
+            self.turn_user_id = None
+            self.finished = True
+            self._attach_postgame_controls(row=1)
+
+        await self._finalize_and_edit(interaction)
+
 
 # ---------------------------------------------------------------------------
-# 4. Number Guess (Modifiable Range & Attempts)
+# 4. Number Guess
 # ---------------------------------------------------------------------------
 
 class NumberGuessModal(discord.ui.Modal):
     def __init__(self, game: "NumberGuessView"):
-        super().__init__(title=f"Guess Secret Number (1–{game.max_num})")
+        super().__init__(title=f"Guess Number (1–{game.max_num})")
         self.game = game
         self.guess_input = discord.ui.TextInput(
-            label=f"Enter an integer (1 to {game.max_num})",
+            label=f"Enter a number (1 to {game.max_num})",
             placeholder=str(game.max_num // 2),
             min_length=1,
             max_length=5,
@@ -1437,14 +1610,20 @@ class NumberGuessModal(discord.ui.Modal):
 
 class NumberGuessView(BaseMinigameView):
     def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
-        super().__init__(bot, p1, p2, rules, timeout=300)
         self.max_num = rules.ng_max
         self.max_attempts = rules.ng_attempts
         self.secret = random.randint(1, self.max_num)
         self.p1_turn = True
+        self.low_bound = 1
+        self.high_bound = self.max_num
         self.history: list[str] = []
-        self.finished = False
         self.summary = ""
+        super().__init__(bot, p1, p2, rules)
+
+    def _current_active_user_id(self) -> int | None:
+        if self.p2 is None:
+            return self.p1.id
+        return self.p1.id if self.p1_turn else self.p2.id
 
     @property
     def current_player(self) -> discord.abc.User:
@@ -1457,26 +1636,22 @@ class NumberGuessView(BaseMinigameView):
         if self.finished:
             return make_embed(
                 f"🔢 Number Guess (1–{self.max_num:,}) — Complete",
-                f"**Rules:** {self.rules.summary_text()}\n\n{self.summary}{extra_note}\n\n**Guess Log:**\n{recent}",
+                f"**Rules:** {self.rules.summary_text()}\n\n{self.summary}{extra_note}\n\n**Log:**\n{recent}",
                 XM_SUCCESS,
             )
+        range_hint = f"`{self.low_bound:,} – {self.high_bound:,}`"
         if self.p2 is None:
             left = self.max_attempts - len(self.history)
             return make_embed(
                 f"🔢 Number Guess (1–{self.max_num:,} Solo)",
-                f"**Player:** {self.p1.mention}\n"
-                f"**Rules:** {self.rules.summary_text()}\n"
-                f"**Attempts Left:** `{left}/{self.max_attempts}`\n\n"
-                f"**Guess Log:**\n{recent}",
+                f"**Player:** {self.p1.mention} • **Tries Left:** `{left}/{self.max_attempts}`\n"
+                f"**Narrowed Range:** {range_hint} • *10m inactivity limit*\n\n**Log:**\n{recent}",
                 XM_PRIMARY,
             )
         return make_embed(
             f"🔢 Number Guess Duel (1–{self.max_num:,})",
-            f"**Player 1:** {self.p1.mention}\n"
-            f"**Player 2:** {self.p2.mention}\n"
-            f"**Rules:** {self.rules.summary_text()}\n"
-            f"**Turn:** {self.current_player.mention}\n\n"
-            f"**Guess Log:**\n{recent}",
+            f"**P1:** {self.p1.mention} • **P2:** {self.p2.mention}\n"
+            f"**Turn:** {self.current_player.mention} • **Range:** {range_hint} • *10m inactivity limit*\n\n**Log:**\n{recent}",
             XM_PRIMARY,
         )
 
@@ -1497,43 +1672,38 @@ class NumberGuessView(BaseMinigameView):
         if val == self.secret:
             self.history.append(f"🎯 **{interaction.user.display_name}:** `{val}` — **EXACT MATCH!**")
             self.finished = True
-            self.summary = f"🏆 **{interaction.user.mention}** cracked **`{self.secret}`**!"
+            self.summary = f"🏆 **{interaction.user.mention}** guessed **`{self.secret}`**!"
             self._attach_postgame_controls(row=1)
-            if self.p2 is None:
-                elo_note = "\n" + await record_match_outcome(
-                    self.bot,
-                    winner=None,
-                    loser=None,
-                    difficulty_mult=self.rules.difficulty_multiplier(),
-                    solo_player=self.p1,
-                    solo_won=True,
-                )
-            else:
+            if self.p2 is not None:
                 winner = interaction.user
                 loser = self.p2 if winner.id == self.p1.id else self.p1
-                elo_note = "\n" + await record_match_outcome(
+                elo_note = await record_competitive_outcome(
                     self.bot,
+                    p1=self.p1,
+                    p2=self.p2,
                     winner=winner,
                     loser=loser,
                     difficulty_mult=self.rules.difficulty_multiplier(),
                 )
+            else:
+                elo_note = "\n🎮 *Solo win — 0 Elo changed.*"
         else:
-            hint = "Higher ⬆️" if val < self.secret else "Lower ⬇️"
+            if val < self.secret:
+                self.low_bound = max(self.low_bound, val + 1)
+                hint = "Higher ⬆️"
+            else:
+                self.high_bound = min(self.high_bound, val - 1)
+                hint = "Lower ⬇️"
             self.history.append(f"• **{interaction.user.display_name}:** `{val}` → {hint}")
             if self.p2 is None and len(self.history) >= self.max_attempts:
                 self.finished = True
-                self.summary = f"💥 Out of guesses! The secret number was **`{self.secret}`**."
+                self.summary = f"💥 Out of guesses! Secret number was **`{self.secret}`**.\n🎮 *Solo match — 0 Elo changed.*"
                 self._attach_postgame_controls(row=1)
-                elo_note = "\n" + await record_match_outcome(
-                    self.bot,
-                    winner=None,
-                    loser=None,
-                    difficulty_mult=self.rules.difficulty_multiplier(),
-                    solo_player=self.p1,
-                    solo_won=False,
-                )
             elif self.p2 is not None:
                 self.p1_turn = not self.p1_turn
+                self._reset_inactivity_timer()
+            else:
+                self._reset_inactivity_timer()
 
         await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
 
@@ -1549,22 +1719,26 @@ class NumberGuessView(BaseMinigameView):
 
 
 # ---------------------------------------------------------------------------
-# 5. Slots (Modifiable Reels 3–5 & Win Mode: Any 2+ vs Full Line)
+# 5. Slots
 # ---------------------------------------------------------------------------
-
-SLOT_SYMBOLS = ["🍒", "🍋", "🍇", "🔔", "💎", "7️⃣"]
-SLOT_WEIGHTS = [30, 26, 20, 12, 8, 4]
-
 
 class SlotsView(BaseMinigameView):
     def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
-        super().__init__(bot, p1, p2, rules, timeout=240)
         self.reels = rules.slots_reels
         self.mode = rules.slots_mode
         self.p1_spin: list[str] | None = None
         self.p2_spin: list[str] | None = None
-        self.finished = False
         self.summary = ""
+        super().__init__(bot, p1, p2, rules)
+
+    def _current_active_user_id(self) -> int | None:
+        if self.p2 is None:
+            return None if self.p1_spin is not None else self.p1.id
+        if self.p1_spin is None:
+            return self.p1.id
+        if self.p2_spin is None:
+            return self.p2.id
+        return None
 
     def _roll_reels(self) -> list[str]:
         return random.choices(SLOT_SYMBOLS, weights=SLOT_WEIGHTS, k=self.reels)
@@ -1574,31 +1748,29 @@ class SlotsView(BaseMinigameView):
         top_sym, top_cnt = counts.most_common(1)[0]
         sym_rank = SLOT_SYMBOLS.index(top_sym) + 1
         if top_cnt == self.reels:
-            return 100 + sym_rank * 15, f"**JACKPOT! ({top_cnt}x {top_sym})**"
+            return 100 + sym_rank * 15, f"**JACKPOT ({top_cnt}× {top_sym})**"
         if self.mode == "any" and top_cnt >= 2:
-            return top_cnt * 15 + sym_rank * 3, f"**{top_cnt}x {top_sym}**"
-        return sym_rank, f"High symbol {top_sym} (No match)"
+            return top_cnt * 15 + sym_rank * 3, f"**{top_cnt}× {top_sym}**"
+        return sym_rank, f"High {top_sym}"
 
     def _format_spin(self, spin: list[str] | None) -> str:
-        if spin is None:
-            return " | ".join(["❓"] * self.reels)
-        return " | ".join(spin)
+        return " | ".join(["❓"] * self.reels) if spin is None else " | ".join(spin)
 
     def build_embed(self, extra_note: str = "") -> discord.Embed:
         if self.p2 is None:
             desc = (
                 f"**Player:** {self.p1.mention}\n"
-                f"**Rules:** {self.rules.summary_text()}\n\n"
+                f"**Rules:** {self.rules.summary_text()} • *10m inactivity limit*\n\n"
                 f"🎰 `[ {self._format_spin(self.p1_spin)} ]`\n\n"
-                f"{self.summary if self.finished else 'Click **Spin Reels** to pull the lever!'}{extra_note}"
+                f"{self.summary if self.finished else 'Pull the lever with **Spin Reels**!'}{extra_note}"
             )
             return make_embed("🎰 Slots", desc, XM_SUCCESS if self.finished else XM_PRIMARY)
 
         desc = (
-            f"**Player 1:** {self.p1.mention} → `[ {self._format_spin(self.p1_spin)} ]`\n"
-            f"**Player 2:** {self.p2.mention} → `[ {self._format_spin(self.p2_spin)} ]`\n"
-            f"**Rules:** {self.rules.summary_text()}\n\n"
-            f"{self.summary if self.finished else 'Both players click **Spin Reels** to compare scores!'}{extra_note}"
+            f"**P1:** {self.p1.mention} → `[ {self._format_spin(self.p1_spin)} ]`\n"
+            f"**P2:** {self.p2.mention} → `[ {self._format_spin(self.p2_spin)} ]`\n"
+            f"**Rules:** {self.rules.summary_text()} • *10m inactivity limit*\n\n"
+            f"{self.summary if self.finished else 'Both players click **Spin Reels**!'}{extra_note}"
         )
         return make_embed("🎰 Slots Duel", desc, XM_SUCCESS if self.finished else XM_PRIMARY)
 
@@ -1619,17 +1791,9 @@ class SlotsView(BaseMinigameView):
             score, label = self._score_spin(self.p1_spin)
             won = score >= 30
             self.finished = True
-            self.summary = f"{'🏆 **WINNER!**' if won else '💀 **No Win**'} — {label}"
+            self.summary = f"{'🏆 **HIT!**' if won else '💀 **No Match**'} — {label}\n🎮 *Solo spin — 0 Elo changed.*"
             self._attach_postgame_controls(row=1)
-            elo_note = "\n" + await record_match_outcome(
-                self.bot,
-                winner=None,
-                loser=None,
-                difficulty_mult=self.rules.difficulty_multiplier(),
-                solo_player=self.p1,
-                solo_won=won,
-            )
-            await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
+            await interaction.response.edit_message(embed=self.build_embed(), view=self)
             return
 
         if uid == self.p1.id:
@@ -1653,38 +1817,26 @@ class SlotsView(BaseMinigameView):
             self._attach_postgame_controls(row=1)
             if s1 > s2:
                 self.summary = f"🏆 **{self.p1.mention} wins!** ({l1} vs {l2})"
-                elo_note = "\n" + await record_match_outcome(
-                    self.bot, winner=self.p1, loser=self.p2, difficulty_mult=self.rules.difficulty_multiplier()
+                elo_note = await record_competitive_outcome(
+                    self.bot, p1=self.p1, p2=self.p2, winner=self.p1, loser=self.p2, difficulty_mult=self.rules.difficulty_multiplier()
                 )
             elif s2 > s1:
                 self.summary = f"🏆 **{self.p2.mention} wins!** ({l2} vs {l1})"
-                elo_note = "\n" + await record_match_outcome(
-                    self.bot, winner=self.p2, loser=self.p1, difficulty_mult=self.rules.difficulty_multiplier()
+                elo_note = await record_competitive_outcome(
+                    self.bot, p1=self.p1, p2=self.p2, winner=self.p2, loser=self.p1, difficulty_mult=self.rules.difficulty_multiplier()
                 )
             else:
                 self.summary = f"🤝 **Tie!** ({l1})"
+                elo_note = "\n🤝 *Tie — no Elo changed.*"
+        else:
+            self._reset_inactivity_timer()
 
         await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
 
 
 # ---------------------------------------------------------------------------
-# 6. Poker (5-Card Draw with Secret Hands, Discards, & Wild Deuces Modifier)
+# 6. Poker (5-Card Draw)
 # ---------------------------------------------------------------------------
-
-POKER_RANK_ORDER = {"2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "10": 10, "J": 11, "Q": 12, "K": 13, "A": 14}
-POKER_HAND_NAMES = {
-    9: "Five of a Kind",
-    8: "Straight Flush",
-    7: "Four of a Kind",
-    6: "Full House",
-    5: "Flush",
-    4: "Straight",
-    3: "Three of a Kind",
-    2: "Two Pair",
-    1: "One Pair",
-    0: "High Card",
-}
-
 
 def _eval_5card(hand: list[str], wild_deuces: bool = False) -> tuple[int, list[int]]:
     def _eval_plain(cards: list[str]) -> tuple[int, list[int]]:
@@ -1739,8 +1891,7 @@ def _eval_5card(hand: list[str], wild_deuces: bool = False) -> tuple[int, list[i
 
     best = (-1, [0])
     target_suit = non_deuces[0][-1] if non_deuces else "♠"
-    fast_subs = [f"{r}{target_suit}" for r in RANKS if r != "2"] + [f"{r}♥" for r in RANKS if r != "2"]
-    all_subs = list(dict.fromkeys(fast_subs))
+    subs = list(dict.fromkeys([f"{r}{target_suit}" for r in RANKS if r != "2"] + [f"{r}♥" for r in RANKS if r != "2"]))
 
     def _search(idx: int, current: list[str]):
         nonlocal best
@@ -1749,7 +1900,7 @@ def _eval_5card(hand: list[str], wild_deuces: bool = False) -> tuple[int, list[i
             if score > best:
                 best = score
             return
-        for c in all_subs:
+        for c in subs:
             _search(idx + 1, current + [c])
 
     _search(0, [])
@@ -1762,8 +1913,8 @@ class PokerDiscardModal(discord.ui.Modal):
         self.game = game
         self.is_p1 = is_p1
         self.discard_field = discord.ui.TextInput(
-            label="Card positions to swap (1–5) or 'none'",
-            placeholder="e.g. 2 4 5  (or type none to stand pat)",
+            label="Card positions (1–5) or 'none'",
+            placeholder="e.g. 2 4 5  (or type none to keep all)",
             min_length=1,
             max_length=15,
             required=True,
@@ -1776,7 +1927,6 @@ class PokerDiscardModal(discord.ui.Modal):
 
 class PokerDrawView(BaseMinigameView):
     def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
-        super().__init__(bot, p1, p2, rules, timeout=360)
         self.max_discards = rules.poker_max_discards
         self.wild_deuces = rules.poker_wild_deuces
         self.deck = _new_shoe(1)
@@ -1788,19 +1938,25 @@ class PokerDrawView(BaseMinigameView):
         self.p2_ready = False if p2 else True
 
         self.house_hand = [self.deck.pop() for _ in range(5)] if not p2 else []
-        self.finished = False
         self.summary = ""
+        super().__init__(bot, p1, p2, rules)
+
+    def _current_active_user_id(self) -> int | None:
+        if not self.p1_ready:
+            return self.p1.id
+        if self.p2 is not None and not self.p2_ready:
+            return self.p2.id
+        return None
 
     def _fmt_cards(self, cards: list[str], numbered: bool = False) -> str:
         if numbered:
             return "  ".join(f"`[{i+1}] {c}`" for i, c in enumerate(cards))
         return " ".join(f"`{c}`" for c in cards)
 
-    def _house_auto_draw(self):
+    def _house_auto_draw(self) -> None:
         if self.max_discards <= 0:
             return
-        vals = [c[:-1] for c in self.house_hand]
-        counts = Counter(vals)
+        counts = Counter(c[:-1] for c in self.house_hand)
         keep = [c for c in self.house_hand if counts[c[:-1]] >= 2 or (self.wild_deuces and c[:-1] == "2")]
         swaps = min(self.max_discards, 5 - len(keep))
         new_hand = keep + [c for c in self.house_hand if c not in keep][swaps:]
@@ -1808,25 +1964,24 @@ class PokerDrawView(BaseMinigameView):
             new_hand.append(self.deck.pop())
         self.house_hand = new_hand
 
-    async def apply_discard(self, interaction: discord.Interaction, is_p1: bool, raw: str):
+    async def apply_discard(self, interaction: discord.Interaction, is_p1: bool, raw: str, via_modal: bool = True):
         expected_id = self.p1.id if is_p1 else (self.p2.id if self.p2 else -1)
         if interaction.user.id != expected_id:
-            await _safe_send_ephemeral(interaction, "This discard prompt belongs to another player.")
+            await _safe_send_ephemeral(interaction, "This hand prompt belongs to another player.")
             return
         if self.finished:
             await _safe_send_ephemeral(interaction, "This Poker hand is already finished.")
             return
         if (is_p1 and self.p1_ready) or (not is_p1 and self.p2_ready):
-            await _safe_send_ephemeral(interaction, "You have already locked in your final hand.")
+            await _safe_send_ephemeral(interaction, "You already locked in your final hand.")
             return
 
         cleaned = raw.strip().lower()
         indices: set[int] = set()
         if cleaned not in {"none", "0", "stand", "keep"}:
-            tokens = cleaned.replace(",", " ").split()
-            for tok in tokens:
+            for tok in cleaned.replace(",", " ").split():
                 if not tok.isdigit() or not (1 <= int(tok) <= 5):
-                    await _safe_send_ephemeral(interaction, "Enter card numbers `1` through `5` (e.g. `1 3`) or `none`.")
+                    await _safe_send_ephemeral(interaction, "Enter card numbers `1–5` (e.g. `1 3`) or `none`.")
                     return
                 indices.add(int(tok) - 1)
             if len(indices) > self.max_discards:
@@ -1842,7 +1997,8 @@ class PokerDrawView(BaseMinigameView):
         else:
             self.p2_ready = True
 
-        await _safe_send_ephemeral(interaction, f"✅ Final Hand Locked: {self._fmt_cards(hand)}")
+        if via_modal:
+            await _safe_send_ephemeral(interaction, f"✅ Final Hand Locked: {self._fmt_cards(hand)}")
 
         elo_note = ""
         if self.p1_ready and self.p2_ready:
@@ -1856,38 +2012,37 @@ class PokerDrawView(BaseMinigameView):
                 sh = _eval_5card(self.house_hand, self.wild_deuces)
                 nameh = POKER_HAND_NAMES[sh[0]]
                 if s1 > sh:
-                    self.summary = f"🏆 **{self.p1.mention} wins!** (`{name1}` vs House `{nameh}`)"
-                    elo_note = "\n" + await record_match_outcome(
-                        self.bot, None, None, self.rules.difficulty_multiplier(), solo_player=self.p1, solo_won=True
-                    )
+                    self.summary = f"🏆 **{self.p1.mention} wins!** (`{name1}` vs House `{nameh}`)\n🎮 *Solo hand — 0 Elo changed.*"
                 elif sh > s1:
-                    self.summary = f"♠️ House wins (`{nameh}` vs `{name1}`)."
-                    elo_note = "\n" + await record_match_outcome(
-                        self.bot, None, None, self.rules.difficulty_multiplier(), solo_player=self.p1, solo_won=False
-                    )
+                    self.summary = f"♠️ House wins (`{nameh}` vs `{name1}`).\n🎮 *Solo hand — 0 Elo changed.*"
                 else:
-                    self.summary = f"🤝 **Split Pot (Tie)!** Both hold `{name1}`."
+                    self.summary = f"🤝 **Split Pot!** Both hold `{name1}`.\n🎮 *Solo hand — 0 Elo changed.*"
             else:
                 s2 = _eval_5card(self.p2_hand, self.wild_deuces)
                 name2 = POKER_HAND_NAMES[s2[0]]
                 if s1 > s2:
                     self.summary = f"🏆 **{self.p1.mention} wins!** (`{name1}` vs `{name2}`)"
-                    elo_note = "\n" + await record_match_outcome(
-                        self.bot, winner=self.p1, loser=self.p2, difficulty_mult=self.rules.difficulty_multiplier()
+                    elo_note = await record_competitive_outcome(
+                        self.bot, p1=self.p1, p2=self.p2, winner=self.p1, loser=self.p2, difficulty_mult=self.rules.difficulty_multiplier()
                     )
                 elif s2 > s1:
                     self.summary = f"🏆 **{self.p2.mention} wins!** (`{name2}` vs `{name1}`)"
-                    elo_note = "\n" + await record_match_outcome(
-                        self.bot, winner=self.p2, loser=self.p1, difficulty_mult=self.rules.difficulty_multiplier()
+                    elo_note = await record_competitive_outcome(
+                        self.bot, p1=self.p1, p2=self.p2, winner=self.p2, loser=self.p1, difficulty_mult=self.rules.difficulty_multiplier()
                     )
                 else:
-                    self.summary = f"🤝 **Split Pot (Tie)!** Both hold `{name1}`."
+                    self.summary = f"🤝 **Split Pot!** Both hold `{name1}`."
+                    elo_note = "\n🤝 *Tie — no Elo changed.*"
+        else:
+            self._reset_inactivity_timer()
 
-        if self.message is not None:
+        if via_modal and self.message is not None:
             try:
                 await self.message.edit(embed=self.build_embed(extra_note=elo_note), view=self)
             except discord.HTTPException:
                 pass
+        elif not via_modal:
+            await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
 
     def build_embed(self, extra_note: str = "") -> discord.Embed:
         if self.finished:
@@ -1901,28 +2056,15 @@ class PokerDrawView(BaseMinigameView):
                     f"**{self.p1.display_name}:** {self._fmt_cards(self.p1_hand)} — **{POKER_HAND_NAMES[_eval_5card(self.p1_hand, self.wild_deuces)[0]]}**\n"
                     f"**{self.p2.display_name}:** {self._fmt_cards(self.p2_hand)} — **{POKER_HAND_NAMES[_eval_5card(self.p2_hand, self.wild_deuces)[0]]}**"
                 )
-            return make_embed(
-                "♠️ Poker (5-Card Draw) — Showdown",
-                f"**Rules:** {self.rules.summary_text()}\n\n{body}\n\n{self.summary}{extra_note}",
-                XM_SUCCESS,
-            )
+            return make_embed("♠️ Poker (5-Card Draw) — Showdown", f"**Rules:** {self.rules.summary_text()}\n\n{body}\n\n{self.summary}{extra_note}", XM_SUCCESS)
 
         p1_st = "✅ Locked" if self.p1_ready else "⏳ Drawing"
-        if self.p2 is None:
-            return make_embed(
-                "♠️ Poker (5-Card Draw vs House)",
-                f"**Player:** {self.p1.mention} ({p1_st})\n"
-                f"**Rules:** {self.rules.summary_text()}\n\n"
-                f"Click **View Hand** to see your 5 cards privately, then **Discard / Lock Hand**.",
-                XM_PRIMARY,
-            )
-        p2_st = "✅ Locked" if self.p2_ready else "⏳ Drawing"
+        opp_line = "" if self.p2 is None else f"**P2:** {self.p2.mention} ({'✅ Locked' if self.p2_ready else '⏳ Drawing'})\n"
         return make_embed(
             "♠️ Poker (5-Card Draw)",
-            f"**Player 1:** {self.p1.mention} ({p1_st})\n"
-            f"**Player 2:** {self.p2.mention} ({p2_st})\n"
-            f"**Rules:** {self.rules.summary_text()}\n\n"
-            f"Click **View Hand** to check your cards secretly, then **Discard / Lock Hand**.",
+            f"**P1:** {self.p1.mention} ({p1_st})\n{opp_line}"
+            f"**Rules:** {self.rules.summary_text()} • *10m inactivity limit*\n\n"
+            f"Use **View Hand** to check cards privately, then **Discard / Lock** or **Stand Pat**.",
             XM_PRIMARY,
         )
 
@@ -1936,7 +2078,7 @@ class PokerDrawView(BaseMinigameView):
         else:
             await _safe_send_ephemeral(interaction, "You are not seated at this Poker table.")
 
-    @discord.ui.button(label="Discard / Lock Hand", emoji="🃏", style=discord.ButtonStyle.primary, row=0)
+    @discord.ui.button(label="Discard / Lock", emoji="🃏", style=discord.ButtonStyle.primary, row=0)
     async def draw_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self.finished:
             await _safe_send_ephemeral(interaction, "This hand is already finished.")
@@ -1944,53 +2086,59 @@ class PokerDrawView(BaseMinigameView):
         uid = interaction.user.id
         if uid == self.p1.id:
             if self.p1_ready:
-                await _safe_send_ephemeral(interaction, "Your final hand is already locked.")
+                await _safe_send_ephemeral(interaction, "Your hand is already locked.")
                 return
             await interaction.response.send_modal(PokerDiscardModal(self, is_p1=True))
         elif self.p2 and uid == self.p2.id:
             if self.p2_ready:
-                await _safe_send_ephemeral(interaction, "Your final hand is already locked.")
+                await _safe_send_ephemeral(interaction, "Your hand is already locked.")
                 return
             await interaction.response.send_modal(PokerDiscardModal(self, is_p1=False))
         else:
             await _safe_send_ephemeral(interaction, "You are not seated at this Poker table.")
 
+    @discord.ui.button(label="Stand Pat", emoji="✋", style=discord.ButtonStyle.success, row=0)
+    async def stand_pat_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished:
+            await _safe_send_ephemeral(interaction, "This hand is already finished.")
+            return
+        uid = interaction.user.id
+        if uid == self.p1.id:
+            await self.apply_discard(interaction, is_p1=True, raw="none", via_modal=False)
+        elif self.p2 and uid == self.p2.id:
+            await self.apply_discard(interaction, is_p1=False, raw="none", via_modal=False)
+        else:
+            await _safe_send_ephemeral(interaction, "You are not seated at this Poker table.")
+
 
 # ---------------------------------------------------------------------------
-# 7. Coinflip (Modifiable Best-of Series: 1, 3, 5, 7, or 9)
+# 7. Coinflip
 # ---------------------------------------------------------------------------
 
 class CoinflipView(BaseMinigameView):
     def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
-        super().__init__(bot, p1, p2, rules, timeout=240)
         self.best_of = rules.cf_best_of
         self.needed_wins = (self.best_of // 2) + 1
         self.p1_score = 0
         self.p2_score = 0
         self.round_num = 1
         self.last_flip_note = "Call **Heads** or **Tails** to start!"
-        self.finished = False
         self.summary = ""
+        super().__init__(bot, p1, p2, rules)
+
+    def _current_active_user_id(self) -> int | None:
+        return None if self.finished else self.p1.id
 
     def build_embed(self, extra_note: str = "") -> discord.Embed:
         opp_name = self.p2.display_name if self.p2 else "House"
         header = (
-            f"**{self.p1.display_name}:** `{self.p1_score}` | **{opp_name}:** `{self.p2_score}` "
-            f"*(First to `{self.needed_wins}`)*\n"
-            f"**Rules:** {self.rules.summary_text()}\n\n"
+            f"**{self.p1.display_name}:** `{self.p1_score}` • **{opp_name}:** `{self.p2_score}` *(First to `{self.needed_wins}`)*\n"
+            f"**Rules:** {self.rules.summary_text()} • *10m inactivity limit*\n\n"
             f"{self.last_flip_note}"
         )
         if self.finished:
-            return make_embed(
-                f"🪙 Coinflip (Best of {self.best_of}) — Final",
-                f"{header}\n\n{self.summary}{extra_note}",
-                XM_SUCCESS,
-            )
-        return make_embed(
-            f"🪙 Coinflip — Round {self.round_num} (Best of {self.best_of})",
-            f"{header}\n\n{self.p1.mention}, call **Heads** or **Tails**!",
-            XM_PRIMARY,
-        )
+            return make_embed(f"🪙 Coinflip (Bo{self.best_of}) — Final", f"{header}\n\n{self.summary}{extra_note}", XM_SUCCESS)
+        return make_embed(f"🪙 Coinflip — Round {self.round_num} (Bo{self.best_of})", f"{header}\n\n{self.p1.mention}, call **Heads** or **Tails**!", XM_PRIMARY)
 
     async def _flip(self, interaction: discord.Interaction, call: Literal["heads", "tails"]):
         if self.finished:
@@ -2009,7 +2157,7 @@ class CoinflipView(BaseMinigameView):
 
         opp_label = self.p2.mention if self.p2 else "House"
         self.last_flip_note = (
-            f"🪙 Round {self.round_num}: Landed **{outcome.title()}** — "
+            f"🪙 Round {self.round_num}: **{outcome.title()}** — "
             f"{f'✅ {self.p1.mention} scored!' if p1_hit else f'❌ {opp_label} scored!'}"
         )
         self.round_num += 1
@@ -2020,17 +2168,20 @@ class CoinflipView(BaseMinigameView):
             self._attach_postgame_controls(row=1)
             p1_won = self.p1_score > self.p2_score
             if self.p2 is None:
-                self.summary = f"🏆 **{self.p1.mention} wins the series!**" if p1_won else "💀 **House wins the series!**"
-                elo_note = "\n" + await record_match_outcome(
-                    self.bot, None, None, self.rules.difficulty_multiplier(), solo_player=self.p1, solo_won=p1_won
+                self.summary = (
+                    f"🏆 **{self.p1.mention} wins the series!**\n🎮 *Solo series — 0 Elo changed.*"
+                    if p1_won
+                    else "💀 **House wins the series!**\n🎮 *Solo series — 0 Elo changed.*"
                 )
             else:
                 winner = self.p1 if p1_won else self.p2
                 loser = self.p2 if p1_won else self.p1
                 self.summary = f"🏆 **{winner.mention} wins the series!**"
-                elo_note = "\n" + await record_match_outcome(
-                    self.bot, winner=winner, loser=loser, difficulty_mult=self.rules.difficulty_multiplier()
+                elo_note = await record_competitive_outcome(
+                    self.bot, p1=self.p1, p2=self.p2, winner=winner, loser=loser, difficulty_mult=self.rules.difficulty_multiplier()
                 )
+        else:
+            self._reset_inactivity_timer()
 
         await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
 
@@ -2044,7 +2195,7 @@ class CoinflipView(BaseMinigameView):
 
 
 # ---------------------------------------------------------------------------
-# Launcher & P1-Only Customizable Menu Lobby (With Both Players' Leaderboard Stats)
+# Launcher & P1-Only Customizable Lobby
 # ---------------------------------------------------------------------------
 
 async def _launch_game_on_message(
@@ -2056,10 +2207,7 @@ async def _launch_game_on_message(
 ) -> bool:
     game_key = rules.game_key
     if game_key in TWO_PLAYER_ONLY_GAMES and p2 is None:
-        await _safe_send_ephemeral(
-            interaction,
-            f"**{_game_title(game_key)}** requires Player 2 to join before starting.",
-        )
+        await _safe_send_ephemeral(interaction, f"**{_game_title(game_key)}** requires Player 2 to join before starting.")
         return False
 
     if p2 is not None and p2.id == p1.id and game_key in TWO_PLAYER_ONLY_GAMES:
@@ -2105,12 +2253,12 @@ class GameSelectMenu(discord.ui.Select["MinigameLobbyView"]):
                 value=g,
                 emoji=_game_emoji(g),
                 default=(g == selected_key),
-                description="2 players required" if (g in TWO_PLAYER_ONLY_GAMES and not has_p2) else "Solo or 1v1 • Customizable",
+                description="2P required (Elo)" if (g in TWO_PLAYER_ONLY_GAMES and not has_p2) else ("1v1 Elo • Solo 0 Elo" if has_p2 else "Solo 0 Elo • 1v1 Elo"),
             )
             for g in GAME_KEYS
         ]
         super().__init__(
-            placeholder="Player 1: Choose a minigame...",
+            placeholder="Player 1: Select a minigame...",
             min_values=1,
             max_values=1,
             options=options,
@@ -2123,7 +2271,7 @@ class GameSelectMenu(discord.ui.Select["MinigameLobbyView"]):
         if interaction.user.id != lobby.p1.id:
             await _safe_send_ephemeral(
                 interaction,
-                f"Only Player 1 ({lobby.p1.mention}) can choose or modify games in this menu.",
+                f"Only Player 1 ({lobby.p1.mention}) can select or customize games in this menu.",
             )
             return
 
@@ -2143,7 +2291,7 @@ class MinigameLobbyView(discord.ui.View):
         p2: discord.abc.User | None = None,
         stats_cache: dict[int, PlayerStats] | None = None,
     ):
-        super().__init__(timeout=360)
+        super().__init__(timeout=INACTIVITY_TIMEOUT_SECONDS)
         self.bot = bot
         self.p1 = p1
         self.p2 = p2
@@ -2159,14 +2307,11 @@ class MinigameLobbyView(discord.ui.View):
         if self.closed:
             return
 
-        # Row 0: P1-only game dropdown
         self.add_item(GameSelectMenu(selected_key=self.selected_game, has_p2=self.p2 is not None))
 
-        # Row 1: P1 start & customization controls
         needs_p2 = self.selected_game in TWO_PLAYER_ONLY_GAMES and self.p2 is None
-        start_label = "Start Modified" if self.rules.modified else "Start Default"
         start_btn = discord.ui.Button(
-            label=start_label,
+            label="Start Modified" if self.rules.modified else "Start Default",
             emoji="▶️",
             style=discord.ButtonStyle.success,
             disabled=needs_p2,
@@ -2175,69 +2320,33 @@ class MinigameLobbyView(discord.ui.View):
         start_btn.callback = self._on_start
         self.add_item(start_btn)
 
-        preset_btn = discord.ui.Button(
-            label="Cycle Preset",
-            emoji="🎛️",
-            style=discord.ButtonStyle.primary,
-            row=1,
-        )
+        preset_btn = discord.ui.Button(label="Cycle Preset", emoji="🎛️", style=discord.ButtonStyle.primary, row=1)
         preset_btn.callback = self._on_preset
         self.add_item(preset_btn)
 
-        mod_btn = discord.ui.Button(
-            label="Custom Rules",
-            emoji="⚙️",
-            style=discord.ButtonStyle.secondary,
-            row=1,
-        )
+        mod_btn = discord.ui.Button(label="Custom Rules", emoji="⚙️", style=discord.ButtonStyle.secondary, row=1)
         mod_btn.callback = self._on_modify
         self.add_item(mod_btn)
 
         if self.rules.modified:
-            reset_btn = discord.ui.Button(
-                label="Reset",
-                emoji="↩️",
-                style=discord.ButtonStyle.secondary,
-                row=1,
-            )
+            reset_btn = discord.ui.Button(label="Reset", emoji="↩️", style=discord.ButtonStyle.secondary, row=1)
             reset_btn.callback = self._on_reset_rules
             self.add_item(reset_btn)
 
-        # Row 2: Player 2 seat controls + Refresh Stats + Close
         if self.p2 is None:
-            join_btn = discord.ui.Button(
-                label="Join as Player 2",
-                emoji="🎮",
-                style=discord.ButtonStyle.success,
-                row=2,
-            )
+            join_btn = discord.ui.Button(label="Join as Player 2", emoji="🎮", style=discord.ButtonStyle.success, row=2)
             join_btn.callback = self._on_join
             self.add_item(join_btn)
         else:
-            leave_btn = discord.ui.Button(
-                label="Leave Seat (P2)",
-                emoji="🚪",
-                style=discord.ButtonStyle.secondary,
-                row=2,
-            )
+            leave_btn = discord.ui.Button(label="Leave Seat (P2)", emoji="🚪", style=discord.ButtonStyle.secondary, row=2)
             leave_btn.callback = self._on_leave_p2
             self.add_item(leave_btn)
 
-        refresh_btn = discord.ui.Button(
-            label="Refresh Stats",
-            emoji="🔄",
-            style=discord.ButtonStyle.secondary,
-            row=2,
-        )
+        refresh_btn = discord.ui.Button(label="Refresh Stats", emoji="🔄", style=discord.ButtonStyle.secondary, row=2)
         refresh_btn.callback = self._on_refresh_stats
         self.add_item(refresh_btn)
 
-        cancel_btn = discord.ui.Button(
-            label="Close",
-            emoji="✖️",
-            style=discord.ButtonStyle.danger,
-            row=2,
-        )
+        cancel_btn = discord.ui.Button(label="Close", emoji="✖️", style=discord.ButtonStyle.danger, row=2)
         cancel_btn.callback = self._on_cancel
         self.add_item(cancel_btn)
 
@@ -2254,37 +2363,33 @@ class MinigameLobbyView(discord.ui.View):
             win_gain, lose_drop = _compute_1v1_elo_deltas(
                 p1_stat.elo, p2_stat.elo, self.rules.difficulty_multiplier()
             )
-            stakes_text = (
-                f"⚔️ **1v1 Stakes ({self.p1.display_name}):** `+{win_gain}` Elo on win / `{lose_drop}` Elo on loss"
-            )
+            stakes_line = f"⚔️ **Competitive 1v1 Stakes ({self.p1.display_name}):** `+{win_gain}` Elo on win / `{lose_drop}` Elo on loss"
         else:
-            p2_card = "*Open Seat*\nClick **Join as Player 2** below to challenge!\n*(Solo games can start immediately)*"
-            solo_gain = _compute_solo_elo_delta(p1_stat.elo, True, self.rules.difficulty_multiplier())
-            stakes_text = f"🎯 **Solo Stakes ({self.p1.display_name}):** `+{solo_gain}` Elo on win"
+            p2_card = "*Open Seat*\nClick **Join as Player 2** for competitive 1v1 Elo.\n*(Solo mode = 0 Elo)*"
+            stakes_line = "🎯 **Solo Mode:** `0` Elo (Elo only changes in competitive 1v1 matches)"
 
         needs_p2 = self.selected_game in TWO_PLAYER_ONLY_GAMES and self.p2 is None
-        status_banner = (
-            f"⚠️ **{_game_title(self.selected_game)}** requires **Player 2** to join before starting."
+        banner = (
+            f"⚠️ **{_game_title(self.selected_game)}** needs **Player 2** to join first."
             if needs_p2
-            else f"✅ **Ready to launch!** {self.p1.mention} controls game selection and rule customization."
+            else f"✅ **Ready!** {self.p1.mention} controls game & rule customization • **10m** turn timer."
         )
 
         fields = [
-            ("👤 Player 1 (Host)", p1_card, True),
-            ("👥 Player 2 (Opponent)", p2_card, True),
+            ("👤 Player 1", p1_card, True),
+            ("👥 Player 2", p2_card, True),
             (
-                f"{_game_emoji(self.selected_game)} Selected Game & Rules",
-                f"**Game:** **{_game_title(self.selected_game)}**\n"
+                f"{_game_emoji(self.selected_game)} {_game_title(self.selected_game)}",
                 f"**Rules:** {self.rules.summary_text()}\n"
                 f"**Difficulty:** {self.rules.difficulty_bar()}\n"
-                f"{stakes_text}",
+                f"{stakes_line}",
                 False,
             ),
         ]
 
         return make_embed(
-            "🎮 X Management — Minigame Arena",
-            status_banner,
+            "🎮 X Management — Minigame Lobby",
+            banner,
             XM_SUCCESS if not needs_p2 else XM_PRIMARY,
             fields=fields,
         )
@@ -2321,9 +2426,7 @@ class MinigameLobbyView(discord.ui.View):
 
     async def _on_join(self, interaction: discord.Interaction):
         if interaction.user.id == self.p1.id:
-            await _safe_send_ephemeral(
-                interaction, "You are already Player 1! Wait for an opponent or start a solo game."
-            )
+            await _safe_send_ephemeral(interaction, "You are already Player 1!")
             return
         if self.p2 is not None:
             await _safe_send_ephemeral(interaction, f"{self.p2.mention} already joined as Player 2.")
@@ -2336,7 +2439,7 @@ class MinigameLobbyView(discord.ui.View):
 
     async def _on_leave_p2(self, interaction: discord.Interaction):
         if self.p2 is None or interaction.user.id not in {self.p2.id, self.p1.id}:
-            await _safe_send_ephemeral(interaction, "Only Player 1 or Player 2 can clear the Player 2 seat.")
+            await _safe_send_ephemeral(interaction, "Only Player 1 or Player 2 can clear Player 2.")
             return
         self.p2 = None
         self._rebuild_ui()
@@ -2366,7 +2469,7 @@ class MinigameLobbyView(discord.ui.View):
         if self.message is not None:
             try:
                 await self.message.edit(
-                    embed=make_embed("🎮 Minigame Menu Expired", "Menu closed due to inactivity.", XM_ERROR),
+                    embed=make_embed("🎮 Minigame Menu Expired", "Menu closed after 10 minutes of inactivity.", XM_ERROR),
                     view=self,
                 )
             except discord.HTTPException:
@@ -2374,7 +2477,7 @@ class MinigameLobbyView(discord.ui.View):
 
 
 # ---------------------------------------------------------------------------
-# Cog & Menu-Only Entrypoints (!minigame, /minigame, !leaderboard, /leaderboard)
+# Cog Entrypoints
 # ---------------------------------------------------------------------------
 
 class Minigame(commands.Cog):
@@ -2397,7 +2500,7 @@ class Minigame(commands.Cog):
     @commands.command(name="minigame", aliases=["mg", "games"])
     @commands.check(_prefix_minigame_check)
     async def minigame_prefix(self, ctx: commands.Context):
-        """Open the minigame menu."""
+        """Open the minigame lobby."""
         _, _, stats_map = await _load_channel_leaderboard(self.bot)
         lobby = MinigameLobbyView(bot=self.bot, p1=ctx.author, p2=None, stats_cache=stats_map)
         sent = await ctx.send(embed=lobby.build_embed(), view=lobby)
@@ -2405,7 +2508,7 @@ class Minigame(commands.Cog):
 
     @app_commands.command(
         name="minigame",
-        description="Open the minigame menu to pick, customize, and play games.",
+        description="Open the minigame lobby to pick, customize, and play games.",
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -2427,11 +2530,11 @@ class Minigame(commands.Cog):
     @commands.command(name="leaderboard", aliases=["lb", "elo"])
     @commands.check(_prefix_minigame_check)
     async def leaderboard_prefix(self, ctx: commands.Context):
-        """Display the live server Elo leaderboard cached in the leaderboard channel."""
+        """Display the competitive Elo leaderboard."""
         _, _, stats_map = await _load_channel_leaderboard(self.bot)
         await ctx.send(
             embed=make_embed(
-                "🏆 Minigame Elo Leaderboard",
+                "🏆 Competitive Elo Leaderboard",
                 _render_leaderboard_text(stats_map),
                 XM_PRIMARY,
             )
@@ -2439,7 +2542,7 @@ class Minigame(commands.Cog):
 
     @app_commands.command(
         name="leaderboard",
-        description="View the live minigame Elo leaderboard.",
+        description="View the competitive Elo leaderboard.",
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -2447,7 +2550,7 @@ class Minigame(commands.Cog):
         _, _, stats_map = await _load_channel_leaderboard(self.bot)
         await interaction.response.send_message(
             embed=make_embed(
-                "🏆 Minigame Elo Leaderboard",
+                "🏆 Competitive Elo Leaderboard",
                 _render_leaderboard_text(stats_map),
                 XM_PRIMARY,
             )
