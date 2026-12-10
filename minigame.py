@@ -80,12 +80,12 @@ MAX_ELO = 5000
 STARTING_ELO = 0
 
 INACTIVITY_TIMEOUT_SECONDS = 600.0  # 10 minutes
-FARM_WINDOW_SECONDS = 300.0  # 5-minute rapid-play detection window
-FARM_MATCH_THRESHOLD = 4  # 4+ matches in 5 mins triggers anti-farm penalty
-FARM_ELO_THRESHOLD = 120  # 120+ Elo gained in 5 mins triggers anti-farm penalty
-FARM_PENALTY_DURATION_SECONDS = 600.0  # 10-minute reduced gain & Elo penalty
+FARM_WINDOW_SECONDS = 240.0  # 4-minute same-opponent rapid-play window
+FARM_SAME_OPP_MATCH_THRESHOLD = 5  # 5+ matches vs the SAME opponent in 4 mins triggers penalty
+FARM_SAME_OPP_ELO_THRESHOLD = 280  # 280+ Elo farmed from the SAME opponent in 4 mins triggers penalty
+FARM_PENALTY_DURATION_SECONDS = 480.0  # 8-minute reduced gain & Elo penalty
 FARM_GAIN_MULTIPLIER = 0.35
-FARM_FINE_ELO = 25
+FARM_FINE_ELO = 35
 
 GAME_KEYS = [
     "connect4",
@@ -137,27 +137,27 @@ _LB_LOCK = asyncio.Lock()
 
 
 # ---------------------------------------------------------------------------
-# Anti-Farming Tracker (In-Memory per Bot Process)
+# Anti-Farming Tracker (Same-Opponent Pair Detection)
 # ---------------------------------------------------------------------------
 
 @dataclass
 class _FarmTracker:
-    match_times: dict[int, deque[float]]
-    recent_gains: dict[int, deque[tuple[float, int]]]
+    pair_match_times: dict[tuple[int, int], deque[float]]
+    pair_recent_gains: dict[tuple[int, int], deque[tuple[float, int]]]
     penalty_until: dict[int, float]
-    last_opponent: dict[int, tuple[int, float]]
+    streak_opponent: dict[int, tuple[int, int, float]]  # user_id -> (opp_id, streak_count, last_time)
 
     def __init__(self) -> None:
-        self.match_times = defaultdict(deque)
-        self.recent_gains = defaultdict(deque)
+        self.pair_match_times = defaultdict(deque)
+        self.pair_recent_gains = defaultdict(deque)
         self.penalty_until = {}
-        self.last_opponent = {}
+        self.streak_opponent = {}
 
-    def _prune(self, user_id: int, now: float) -> None:
-        mt = self.match_times[user_id]
+    def _prune_pair(self, pair_key: tuple[int, int], now: float) -> None:
+        mt = self.pair_match_times[pair_key]
         while mt and now - mt[0] > FARM_WINDOW_SECONDS:
             mt.popleft()
-        rg = self.recent_gains[user_id]
+        rg = self.pair_recent_gains[pair_key]
         while rg and now - rg[0][0] > FARM_WINDOW_SECONDS:
             rg.popleft()
 
@@ -170,7 +170,7 @@ class _FarmTracker:
         rem = self.penalty_until.get(user_id, 0.0) - t
         return max(0, int(math.ceil(rem)))
 
-    def apply_match_and_check_farm(
+    def record_pair_activity(
         self,
         user_id: int,
         opponent_id: int,
@@ -178,39 +178,51 @@ class _FarmTracker:
         now: float | None = None,
     ) -> tuple[int, str | None]:
         """
-        Records a competitive match for `user_id`, dampens back-to-back farming against
-        the same opponent, applies 10-minute reduced gains if penalized, and triggers a
-        10-minute anti-farm penalty + Elo deduction if rapid farming is detected.
-        Returns (final_gain, optional_notice).
+        Tracks matches strictly per (user_id, opponent_id) pair so playing varied
+        opponents never triggers false alarms. Only triggers anti-farming if the
+        exact same two users rapidly spam matches/Elo together.
         """
         t = now if now is not None else time.monotonic()
-        self._prune(user_id, t)
+        pair_key = (user_id, opponent_id)
+        self._prune_pair(pair_key, t)
 
-        mt = self.match_times[user_id]
+        mt = self.pair_match_times[pair_key]
         mt.append(t)
+
+        # Update consecutive same-opponent streak
+        prev_opp, prev_streak, prev_time = self.streak_opponent.get(user_id, (-1, 0, 0.0))
+        if prev_opp == opponent_id and (t - prev_time) < 180.0:
+            streak = prev_streak + 1
+        else:
+            streak = 1
+        self.streak_opponent[user_id] = (opponent_id, streak, t)
+
+        # Passive tracking for loser (no Elo gained)
+        if proposed_gain <= 0:
+            if len(mt) >= FARM_SAME_OPP_MATCH_THRESHOLD and not self.is_penalized(user_id, t):
+                self.penalty_until[user_id] = t + FARM_PENALTY_DURATION_SECONDS
+            return 0, None
 
         adjusted_gain = max(1, proposed_gain)
         notes: list[str] = []
 
-        # Dampen repeated instant rematches vs the exact same opponent within 3 minutes
-        prev_opp, prev_time = self.last_opponent.get(user_id, (-1, 0.0))
-        if prev_opp == opponent_id and (t - prev_time) < 180.0:
-            adjusted_gain = max(1, round(adjusted_gain * 0.5))
-            notes.append("repeat-opponent damper applied")
-        self.last_opponent[user_id] = (opponent_id, t)
+        # Gentle damper only on 3+ consecutive rapid rematches vs the exact same opponent
+        if streak >= 3:
+            adjusted_gain = max(1, round(adjusted_gain * 0.7))
+            notes.append(f"same-opponent streak damper ({streak}x)")
 
-        # If currently under a 10-minute farming penalty, cut Elo gain
+        # If currently under a farming penalty, cut Elo gain
         if self.is_penalized(user_id, t):
             adjusted_gain = max(1, round(adjusted_gain * FARM_GAIN_MULTIPLIER))
             rem_min = max(1, math.ceil(self.penalty_remaining_sec(user_id, t) / 60))
             notes.append(f"anti-farm reduced gain ({rem_min}m left)")
 
-        rg = self.recent_gains[user_id]
+        rg = self.pair_recent_gains[pair_key]
         rg.append((t, adjusted_gain))
-        window_gain = sum(g for _, g in rg)
+        pair_window_gain = sum(g for _, g in rg)
 
-        # Detect rapid match farming or excessive Elo gain in 5 minutes
-        if len(mt) >= FARM_MATCH_THRESHOLD or window_gain >= FARM_ELO_THRESHOLD:
+        # Only trigger anti-farm when the SAME pair farms repeatedly
+        if len(mt) >= FARM_SAME_OPP_MATCH_THRESHOLD or pair_window_gain >= FARM_SAME_OPP_ELO_THRESHOLD:
             already_active = self.is_penalized(user_id, t)
             self.penalty_until[user_id] = max(
                 self.penalty_until.get(user_id, 0.0),
@@ -220,7 +232,8 @@ class _FarmTracker:
                 fine_applied = min(adjusted_gain + FARM_FINE_ELO, FARM_FINE_ELO)
                 final_gain = adjusted_gain - fine_applied
                 notes.append(
-                    f"⚠️ **Anti-Farm Triggered:** Rapid match pace detected — `-{fine_applied}` Elo penalty & **0.35x** Elo gain for **10m**."
+                    f"⚠️ **Anti-Farm Triggered:** Repeated rapid matches vs <@{opponent_id}> — "
+                    f"`-{fine_applied}` Elo penalty & **0.35x** Elo gain for **8m**."
                 )
                 return final_gain, " • ".join(notes)
 
@@ -376,26 +389,32 @@ def _compute_1v1_elo_deltas(
     winner_elo: int, loser_elo: int, difficulty_mult: float
 ) -> tuple[int, int]:
     """
-    Competitive 1v1 Elo progression starting from 0 up to 5000.
-    Generous climb curve in lower/mid tiers so competitive wins feel good,
-    with mild rookie loss protection below 400 Elo.
+    Dynamic 1v1 Elo progression (0 -> 5000) designed for active leaderboard movement:
+    - Harder rules/presets strongly boost winner Elo gains (up to 3.0x).
+    - Generous gains AND meaningful losses so rankings actually shift up and down.
     """
-    mult = max(0.9, min(2.4, difficulty_mult))
-    expected_win = 1.0 / (1.0 + math.pow(10.0, (loser_elo - winner_elo) / 480.0))
+    mult = max(0.9, min(3.0, difficulty_mult))
+    # Amplify difficulty bonus for harder matches
+    effective_gain_mult = 1.0 + (mult - 1.0) * 1.45 if mult > 1.0 else mult
 
-    if winner_elo < 1200:
-        climb_factor = 1.35
-    elif winner_elo < 4200:
-        climb_factor = 1.05
+    expected_win = 1.0 / (1.0 + math.pow(10.0, (loser_elo - winner_elo) / 500.0))
+
+    if winner_elo < 1500:
+        climb_factor = 1.45
+    elif winner_elo < 4000:
+        climb_factor = 1.15
     else:
-        climb_factor = max(0.35, (MAX_ELO - winner_elo) / 800.0)
+        climb_factor = max(0.45, (MAX_ELO - winner_elo) / 1000.0)
 
-    k_win = 56.0 * mult * climb_factor
-    raw_gain = max(16, round(k_win * (1.0 - expected_win)))
+    k_win = 74.0 * effective_gain_mult * climb_factor
+    min_gain = max(24, round(24 * effective_gain_mult))
+    raw_gain = max(min_gain, round(k_win * (1.0 - expected_win)))
 
-    rookie_shield = 0.4 if loser_elo < 400 else (0.7 if loser_elo < 1000 else 1.0)
-    k_loss = 30.0 * rookie_shield * (1.0 + (mult - 1.0) * 0.2)
-    raw_loss = max(3, round(k_loss * (1.0 - expected_win))) if loser_elo > 0 else 0
+    # Meaningful Elo loss so leaderboard fluctuates both ways
+    rookie_shield = 0.65 if loser_elo < 300 else (0.85 if loser_elo < 800 else 1.0)
+    k_loss = 52.0 * rookie_shield * (1.0 + (mult - 1.0) * 0.35)
+    min_loss = 10 if loser_elo < 300 else 18
+    raw_loss = max(min_loss, round(k_loss * (1.0 - expected_win))) if loser_elo > 0 else 0
 
     new_winner = min(MAX_ELO, winner_elo + raw_gain)
     new_loser = max(MIN_ELO, loser_elo - raw_loss)
@@ -509,7 +528,7 @@ async def record_competitive_outcome(
 ) -> str:
     """
     Solo matches (p2 is None) award or deduct 0 Elo.
-    Competitive 1v1 matches update Elo and apply anti-farming checks.
+    Competitive 1v1 matches update Elo and check same-opponent farming.
     """
     if p2 is None:
         return "\n🎮 *Casual/Solo match — Elo only changes in competitive 1v1 matches.*"
@@ -526,13 +545,13 @@ async def record_competitive_outcome(
         l_stat = stats_map.get(loser.id) or PlayerStats(loser.id, f"<@{loser.id}>", elo=STARTING_ELO)
 
         base_gain, base_loss = _compute_1v1_elo_deltas(w_stat.elo, l_stat.elo, difficulty_mult)
-        final_gain, farm_note = _FARM_TRACKER.apply_match_and_check_farm(
+        final_gain, farm_note = _FARM_TRACKER.record_pair_activity(
             user_id=winner.id,
             opponent_id=loser.id,
             proposed_gain=base_gain,
         )
-        # Also log match frequency for loser so two players trading rapid wins trigger detection
-        _FARM_TRACKER.apply_match_and_check_farm(
+        # Track loser pair activity passively so win-trading between the same two users is caught
+        _FARM_TRACKER.record_pair_activity(
             user_id=loser.id,
             opponent_id=winner.id,
             proposed_gain=0,
@@ -695,33 +714,36 @@ class GameRules:
         if g == "connect4":
             area_factor = (self.c4_rows * self.c4_cols) / 42.0
             target_factor = self.c4_target / 4.0
-            return round(max(0.9, min(2.3, 0.45 * area_factor + 0.55 * target_factor)), 2)
+            raw = 0.45 * area_factor + 0.55 * target_factor
+            return round(max(0.9, min(2.8, 1.0 + (raw - 1.0) * 1.35 if raw > 1.0 else raw)), 2)
         if g == "tictactoe":
             size_factor = (self.ttt_size * self.ttt_size) / 9.0
             target_factor = self.ttt_target / 3.0
-            return round(max(0.95, min(2.0, 0.4 * size_factor + 0.6 * target_factor)), 2)
+            raw = 0.4 * size_factor + 0.6 * target_factor
+            return round(max(0.95, min(2.5, 1.0 + (raw - 1.0) * 1.35 if raw > 1.0 else raw)), 2)
         if g == "blackjack":
-            deck_bonus = 1.2 if self.bj_decks == 1 else (0.95 if self.bj_decks >= 8 else 1.0)
-            target_bonus = 1.0 + max(0, self.bj_target - 21) * 0.045
-            return round(max(0.95, min(2.0, deck_bonus * target_bonus)), 2)
+            deck_bonus = 1.3 if self.bj_decks == 1 else (0.95 if self.bj_decks >= 8 else 1.0)
+            target_bonus = 1.0 + max(0, self.bj_target - 21) * 0.065
+            return round(max(0.95, min(2.4, deck_bonus * target_bonus)), 2)
         if g == "numberguess":
             optimal_tries = max(1.0, math.log2(max(2, self.ng_max)))
-            return round(max(0.9, min(2.3, optimal_tries / max(1, self.ng_attempts))), 2)
+            raw = optimal_tries / max(1, self.ng_attempts)
+            return round(max(0.9, min(2.8, 1.0 + (raw - 1.0) * 1.4 if raw > 1.0 else raw)), 2)
         if g == "slots":
-            reel_bonus = 1.0 + (self.slots_reels - 3) * 0.3
-            mode_bonus = 1.4 if self.slots_mode == "line" else 1.0
-            return round(max(0.95, min(2.25, reel_bonus * mode_bonus)), 2)
+            reel_bonus = 1.0 + (self.slots_reels - 3) * 0.42
+            mode_bonus = 1.55 if self.slots_mode == "line" else 1.0
+            return round(max(0.95, min(2.75, reel_bonus * mode_bonus)), 2)
         if g == "poker":
-            discard_factor = 1.25 if self.poker_max_discards <= 1 else (0.95 if self.poker_max_discards >= 5 else 1.0)
-            wild_factor = 1.15 if self.poker_wild_deuces else 1.0
-            return round(max(0.95, min(1.9, discard_factor * wild_factor)), 2)
+            discard_factor = 1.35 if self.poker_max_discards <= 1 else (0.95 if self.poker_max_discards >= 5 else 1.0)
+            wild_factor = 1.25 if self.poker_wild_deuces else 1.0
+            return round(max(0.95, min(2.2, discard_factor * wild_factor)), 2)
         if g == "coinflip":
-            return round(1.0 + (self.cf_best_of - 1) * 0.12, 2)
+            return round(1.0 + (self.cf_best_of - 1) * 0.18, 2)
         return 1.0
 
     def difficulty_bar(self) -> str:
         mult = self.difficulty_multiplier()
-        filled = max(1, min(5, round((mult - 0.75) / 0.3)))
+        filled = max(1, min(5, round((mult - 0.75) / 0.38)))
         return "🟥" * filled + "⬛" * (5 - filled) + f" **`{mult:.2f}x`**"
 
     def summary_text(self) -> str:
@@ -891,7 +913,6 @@ class BaseMinigameView(discord.ui.View):
         self._reset_inactivity_timer()
 
     def _current_active_user_id(self) -> int | None:
-        """Override in turn-based views to return whose turn it currently is."""
         return self.p1.id
 
     def _reset_inactivity_timer(self) -> None:
@@ -917,7 +938,6 @@ class BaseMinigameView(discord.ui.View):
 
         active_uid = self._current_active_user_id()
         if self.p2 is not None:
-            # Side whose turn it was NOT on wins
             if active_uid == self.p1.id:
                 winner, loser = self.p2, self.p1
             else:
@@ -935,7 +955,6 @@ class BaseMinigameView(discord.ui.View):
                 f"🏆 **{winner.mention}** wins by inactivity!{elo_note}"
             )
         else:
-            # Solo game: if inactive on P1's turn, P1 forfeits by inactivity (0 Elo change)
             msg_text = (
                 f"⏱️ **Match Timed Out (10m Inactivity).** {self.p1.mention} did not act in time."
                 f"\n🎮 *Solo match — 0 Elo changed.*"
