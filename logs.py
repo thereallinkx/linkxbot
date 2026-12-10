@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import io
 import re
 from typing import Any
 
@@ -15,6 +16,12 @@ LOG_CHANNEL_ID = 1579900596931141754
 STAFF_FORUM_CHANNEL_ID = 1579904543905284196
 STAFF_THREAD_ID = 1579906177527980124
 
+# Optional ignore lists (mirroring Ignored Channels / Ignored Roles)
+IGNORED_CHANNEL_IDS: set[int] = {
+    LOG_CHANNEL_ID,
+}
+IGNORED_ROLE_IDS: set[int] = set()
+
 LOGS_PER_PAGE = 5
 DEFAULT_SCAN_LIMIT = 750
 DEEP_SCAN_LIMIT = 10000
@@ -26,8 +33,11 @@ XM_RED_WARN = getattr(xm, "XM_WARNING", discord.Color.from_rgb(218, 165, 32))
 LOG_TYPE_CHOICES: list[tuple[str, str]] = [
     ("All Logs", "all"),
     ("Message Delete", "message_delete"),
+    ("Image Delete", "image_delete"),
     ("Bulk Delete", "bulk_delete"),
     ("Message Edit", "message_edit"),
+    ("Invite Events", "invite"),
+    ("Moderator Commands", "mod_command"),
     ("Member Join", "member_join"),
     ("Member Leave", "member_leave"),
     ("Member Update", "member_update"),
@@ -35,9 +45,8 @@ LOG_TYPE_CHOICES: list[tuple[str, str]] = [
     ("Role Events", "role"),
     ("Channel Events", "channel"),
     ("Thread Events", "thread"),
-    ("Invite Events", "invite"),
-    ("Voice Events", "voice"),
     ("Emoji / Sticker", "emoji_sticker"),
+    ("Voice Events", "voice"),
     ("Webhook / Integration", "webhook_integration"),
     ("Scheduled Events / Stage", "event_stage"),
     ("Guild / Bot Events", "guild"),
@@ -74,6 +83,32 @@ DANGEROUS_KEYWORDS: tuple[str, ...] = (
     "left server",
     "permission",
     "administrator",
+)
+
+DANGEROUS_COMMANDS: set[str] = {
+    "ban",
+    "unban",
+    "kick",
+    "mute",
+    "unmute",
+    "timeout",
+    "untimeout",
+    "purge",
+    "clear",
+    "lock",
+    "unlock",
+    "denyserver",
+    "mod",
+}
+
+IMAGE_EXTENSIONS: tuple[str, ...] = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".bmp",
+    ".tiff",
 )
 
 
@@ -139,6 +174,34 @@ def _format_channel(channel: Any) -> str:
     if mention:
         return f"{mention} (`{name}` • `{cid}`)"
     return f"`{name}` (`{cid}`)"
+
+
+def _is_ignored_channel(channel: Any) -> bool:
+    if channel is None:
+        return False
+    cid = getattr(channel, "id", None)
+    if cid in IGNORED_CHANNEL_IDS:
+        return True
+    parent_id = getattr(channel, "parent_id", None)
+    if parent_id in IGNORED_CHANNEL_IDS:
+        return True
+    category_id = getattr(channel, "category_id", None)
+    if category_id in IGNORED_CHANNEL_IDS:
+        return True
+    return False
+
+
+def _is_ignored_member(member: Any) -> bool:
+    if not isinstance(member, discord.Member) or not IGNORED_ROLE_IDS:
+        return False
+    return any(r.id in IGNORED_ROLE_IDS for r in member.roles)
+
+
+def _is_image_attachment(att: discord.Attachment) -> bool:
+    if att.content_type and att.content_type.lower().startswith("image/"):
+        return True
+    lowered = (att.filename or "").lower()
+    return lowered.endswith(IMAGE_EXTENSIONS)
 
 
 def _parse_keyword_patterns(raw_keywords: str | None) -> list[tuple[str, re.Pattern[str]]]:
@@ -401,6 +464,7 @@ class Logs(commands.Cog):
         user_ids: list[int | None] | None = None,
         guild_id: int | None = None,
         dangerous: bool = False,
+        files: list[discord.File] | None = None,
     ) -> None:
         try:
             dest = await _resolve_log_destination(self.bot)
@@ -425,7 +489,10 @@ class Logs(commands.Cog):
             dangerous=dangerous,
         )
         try:
-            await dest.send(embed=embed)
+            if files:
+                await dest.send(embed=embed, files=files)
+            else:
+                await dest.send(embed=embed)
         except Exception as exc:
             print(f"[X MANAGEMENT | LOG SEND ERROR] ({log_type}) {exc}")
 
@@ -540,7 +607,7 @@ class Logs(commands.Cog):
             if dangerous and not rec.is_dangerous:
                 continue
             if compiled_patterns:
-                hits = _recognize_password_or_pattern(rec.raw_text, compiled_patterns) if False else _recognize_patterns(rec.raw_text, compiled_patterns)
+                hits = _recognize_patterns(rec.raw_text, compiled_patterns)
                 if not hits:
                     continue
                 rec.matched_patterns = hits
@@ -565,7 +632,6 @@ class Logs(commands.Cog):
     ) -> tuple[list[discord.Embed], LogPaginationView | None]:
         is_owner = _is_bot_owner(requester_id)
 
-        # Restrict deep historical scan and keyword/pattern search strictly to OWNER_ID
         if (deep_history or (keywords and keywords.strip())) and not is_owner:
             return (
                 [
@@ -578,7 +644,6 @@ class Logs(commands.Cog):
                 None,
             )
 
-        # Require a target user when running keyword pattern recognition on a user's logs
         if keywords and keywords.strip() and user is None:
             return (
                 [
@@ -768,13 +833,16 @@ class Logs(commands.Cog):
             await ctx.send(embeds=embeds)
 
     # -----------------------------------------------------------------------
-    # Message Events (Delete, Bulk Delete, Edit)
+    # Message Events (Message Delete, Image Delete, Bulk Delete, Message Edit)
     # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message):
+        if _is_ignored_channel(message.channel) or _is_ignored_member(message.author):
+            return
         if message.author and message.author.bot and message.channel.id == LOG_CHANNEL_ID:
             return
+
         guild = message.guild
         guild_id = guild.id if guild else None
         actor = await self._fetch_audit_actor(
@@ -782,15 +850,31 @@ class Logs(commands.Cog):
             discord.AuditLogAction.message_delete,
             target_id=message.author.id if message.author else None,
         )
-        attachments_info = (
-            "\n".join(f"[{a.filename}]({a.url})" for a in message.attachments)
-            if message.attachments
+
+        image_attachments = [a for a in message.attachments if _is_image_attachment(a)]
+        other_attachments = [a for a in message.attachments if a not in image_attachments]
+        saved_files: list[discord.File] = []
+
+        for img in image_attachments[:3]:
+            try:
+                data = await img.read()
+                if len(data) <= 8 * 1024 * 1024:
+                    saved_files.append(
+                        discord.File(io.BytesIO(data), filename=f"deleted_{img.filename}")
+                    )
+            except Exception:
+                pass
+
+        other_info = (
+            "\n".join(f"`{a.filename}` ({a.size} bytes)" for a in other_attachments)
+            if other_attachments
             else "*None*"
         )
         uid_list = [
             message.author.id if message.author else None,
             actor.id if actor else None,
         ]
+
         await self._dispatch_log(
             "message_delete",
             "Message Deleted",
@@ -800,18 +884,37 @@ class Logs(commands.Cog):
                 ("Deleted By (Audit)", _format_user(actor) if actor else "*Self / Unknown*", True),
                 ("Message ID", f"`{message.id}`", True),
                 ("Content", _truncate(message.content, 1000), False),
-                ("Attachments", _truncate(attachments_info, 600), False),
+                ("Other Attachments", _truncate(other_info, 500), False),
             ],
             user_ids=uid_list,
             guild_id=guild_id,
             dangerous=False,
+            files=saved_files if saved_files else None,
         )
+
+        if image_attachments:
+            img_names = ", ".join(f"`{a.filename}`" for a in image_attachments)
+            await self._dispatch_log(
+                "image_delete",
+                "Image Deleted",
+                f"Image attachment(s) from {_format_user(message.author)} in {_format_channel(message.channel)} were deleted.",
+                fields=[
+                    ("Images", _truncate(img_names, 700), False),
+                    ("Deleted By (Audit)", _format_user(actor) if actor else "*Self / Unknown*", True),
+                    ("Message ID", f"`{message.id}`", True),
+                ],
+                user_ids=uid_list,
+                guild_id=guild_id,
+                dangerous=False,
+            )
 
     @commands.Cog.listener()
     async def on_bulk_message_delete(self, messages: list[discord.Message]):
         if not messages:
             return
         first = messages[0]
+        if _is_ignored_channel(first.channel):
+            return
         guild = first.guild
         guild_id = guild.id if guild else None
         actor = await self._fetch_audit_actor(guild, discord.AuditLogAction.message_bulk_delete)
@@ -837,6 +940,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        if _is_ignored_channel(after.channel) or _is_ignored_member(after.author):
+            return
         if after.author and after.author.bot:
             return
         guild = after.guild
@@ -868,11 +973,91 @@ class Logs(commands.Cog):
         )
 
     # -----------------------------------------------------------------------
-    # Member Events (Join, Leave, Roles, Nicknames, Timeouts)
+    # Invites & Moderator Commands
+    # -----------------------------------------------------------------------
+
+    @commands.Cog.listener()
+    async def on_invite_create(self, invite: discord.Invite):
+        if _is_ignored_channel(invite.channel):
+            return
+        guild_id = invite.guild.id if invite.guild else None
+        await self._dispatch_log(
+            "invite",
+            "Invite Created",
+            f"Invite `{invite.code}` created for {_format_channel(invite.channel)}.",
+            fields=[
+                ("Created By", _format_user(invite.inviter), True),
+                ("Max Uses", f"`{invite.max_uses or 'Unlimited'}`", True),
+                ("Max Age", f"`{invite.max_age or 'Never expires'}`", True),
+            ],
+            user_ids=[invite.inviter.id if invite.inviter else None],
+            guild_id=guild_id,
+            dangerous=False,
+        )
+
+    @commands.Cog.listener()
+    async def on_invite_delete(self, invite: discord.Invite):
+        if _is_ignored_channel(invite.channel):
+            return
+        guild_id = invite.guild.id if invite.guild else None
+        await self._dispatch_log(
+            "invite",
+            "Invite Deleted",
+            f"Invite `{invite.code}` was deleted/revoked in {_format_channel(invite.channel)}.",
+            guild_id=guild_id,
+            dangerous=False,
+        )
+
+    @commands.Cog.listener()
+    async def on_command_completion(self, ctx: commands.Context):
+        if ctx.command is None:
+            return
+        if _is_ignored_channel(ctx.channel) or _is_ignored_member(ctx.author):
+            return
+        cmd_name = ctx.command.qualified_name
+        guild_id = ctx.guild.id if ctx.guild else None
+        is_dang = cmd_name.lower() in DANGEROUS_COMMANDS
+        await self._dispatch_log(
+            "mod_command",
+            "Prefix Command Used",
+            f"{_format_user(ctx.author)} executed `!{cmd_name}` in {_format_channel(ctx.channel)}.",
+            fields=[("Command Input", _truncate(ctx.message.content, 700), False)],
+            user_ids=[ctx.author.id if ctx.author else None],
+            guild_id=guild_id,
+            dangerous=is_dang,
+        )
+
+    @commands.Cog.listener()
+    async def on_app_command_completion(
+        self,
+        interaction: discord.Interaction,
+        command: app_commands.Command | app_commands.ContextMenu,
+    ):
+        if _is_ignored_channel(interaction.channel) or _is_ignored_member(interaction.user):
+            return
+        cmd_name = command.qualified_name
+        guild_id = interaction.guild_id
+        is_dang = cmd_name.lower() in DANGEROUS_COMMANDS
+        opts = interaction.namespace.__dict__ if interaction.namespace else {}
+        opts_str = ", ".join(f"{k}={v}" for k, v in opts.items()) if opts else "*None*"
+        await self._dispatch_log(
+            "mod_command",
+            "Slash Command Used",
+            f"{_format_user(interaction.user)} executed `/{cmd_name}` in {_format_channel(interaction.channel)}.",
+            fields=[("Options", _truncate(opts_str, 700), False)],
+            user_ids=[interaction.user.id if interaction.user else None],
+            guild_id=guild_id,
+            dangerous=is_dang,
+        )
+
+    # -----------------------------------------------------------------------
+    # Member Events (Join, Leave, Role Add/Remove, Timeout, Nickname, Ban/Unban)
     # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
+        if _is_ignored_member(member):
+            return
         created_ts = int(member.created_at.timestamp())
         await self._dispatch_log(
             "member_join",
@@ -889,6 +1074,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
+        if _is_ignored_member(member):
+            return
         kick_actor = await self._fetch_audit_actor(
             member.guild, discord.AuditLogAction.kick, target_id=member.id
         )
@@ -910,6 +1097,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
+        if _is_ignored_member(after) and _is_ignored_member(before):
+            return
         guild_id = after.guild.id
         actor = await self._fetch_audit_actor(
             after.guild, discord.AuditLogAction.member_update, target_id=after.id
@@ -918,7 +1107,7 @@ class Logs(commands.Cog):
         if before.nick != after.nick:
             await self._dispatch_log(
                 "member_update",
-                "Nickname Updated",
+                "Nickname Changed",
                 f"Nickname changed for {_format_user(after)}.",
                 fields=[
                     ("Before", f"`{before.nick or before.name}`", True),
@@ -944,19 +1133,32 @@ class Logs(commands.Cog):
                 or r.permissions.manage_guild
                 for r in added
             )
-            await self._dispatch_log(
-                "member_update",
-                "Member Roles Updated",
-                f"Roles modified for {_format_user(after)}.",
-                fields=[
-                    ("Added Roles", ", ".join(r.mention for r in added) if added else "*None*", True),
-                    ("Removed Roles", ", ".join(r.mention for r in removed) if removed else "*None*", True),
-                    ("Updated By", _format_user(role_actor) if role_actor else "*Unknown*", True),
-                ],
-                user_ids=[after.id, role_actor.id if role_actor else None],
-                guild_id=guild_id,
-                dangerous=elevated,
-            )
+            if added:
+                await self._dispatch_log(
+                    "member_update",
+                    "Member Role Add",
+                    f"Role(s) added to {_format_user(after)}.",
+                    fields=[
+                        ("Added Roles", ", ".join(r.mention for r in added), True),
+                        ("Updated By", _format_user(role_actor) if role_actor else "*Unknown*", True),
+                    ],
+                    user_ids=[after.id, role_actor.id if role_actor else None],
+                    guild_id=guild_id,
+                    dangerous=elevated,
+                )
+            if removed:
+                await self._dispatch_log(
+                    "member_update",
+                    "Member Role Remove",
+                    f"Role(s) removed from {_format_user(after)}.",
+                    fields=[
+                        ("Removed Roles", ", ".join(r.mention for r in removed), True),
+                        ("Updated By", _format_user(role_actor) if role_actor else "*Unknown*", True),
+                    ],
+                    user_ids=[after.id, role_actor.id if role_actor else None],
+                    guild_id=guild_id,
+                    dangerous=False,
+                )
 
         if before.timed_out_until != after.timed_out_until:
             until_txt = (
@@ -966,7 +1168,7 @@ class Logs(commands.Cog):
             )
             await self._dispatch_log(
                 "member_update",
-                "Member Timeout Updated",
+                "Member Timeout",
                 f"Communication timeout state changed for {_format_user(after)}.",
                 fields=[
                     ("Timeout Until", until_txt, True),
@@ -977,16 +1179,12 @@ class Logs(commands.Cog):
                 dangerous=after.timed_out_until is not None,
             )
 
-    # -----------------------------------------------------------------------
-    # Bans / Unbans
-    # -----------------------------------------------------------------------
-
     @commands.Cog.listener()
     async def on_member_ban(self, guild: discord.Guild, user: discord.User | discord.Member):
         actor = await self._fetch_audit_actor(guild, discord.AuditLogAction.ban, target_id=user.id)
         await self._dispatch_log(
             "ban",
-            "Member Banned",
+            "Member Ban",
             f"{_format_user(user)} was banned from **{guild.name}**.",
             fields=[
                 ("Banned By (Audit)", _format_user(actor) if actor else "*Unknown*", True),
@@ -1001,7 +1199,7 @@ class Logs(commands.Cog):
         actor = await self._fetch_audit_actor(guild, discord.AuditLogAction.unban, target_id=user.id)
         await self._dispatch_log(
             "ban",
-            "Member Unbanned",
+            "Member Unban",
             f"{_format_user(user)} was unbanned in **{guild.name}**.",
             fields=[
                 ("Unbanned By (Audit)", _format_user(actor) if actor else "*Unknown*", True),
@@ -1012,7 +1210,7 @@ class Logs(commands.Cog):
         )
 
     # -----------------------------------------------------------------------
-    # Role Events
+    # Role Events (Create, Delete, Update)
     # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
@@ -1020,7 +1218,7 @@ class Logs(commands.Cog):
         actor = await self._fetch_audit_actor(role.guild, discord.AuditLogAction.role_create, role.id)
         await self._dispatch_log(
             "role",
-            "Role Created",
+            "Role Create",
             f"Role {role.mention} (`{role.name}` • `{role.id}`) was created.",
             fields=[("Created By", _format_user(actor) if actor else "*Unknown*", True)],
             user_ids=[actor.id if actor else None],
@@ -1033,7 +1231,7 @@ class Logs(commands.Cog):
         actor = await self._fetch_audit_actor(role.guild, discord.AuditLogAction.role_delete, role.id)
         await self._dispatch_log(
             "role",
-            "Role Deleted",
+            "Role Delete",
             f"Role `{role.name}` (`{role.id}`) was deleted.",
             fields=[("Deleted By", _format_user(actor) if actor else "*Unknown*", True)],
             user_ids=[actor.id if actor else None],
@@ -1060,7 +1258,7 @@ class Logs(commands.Cog):
             return
         await self._dispatch_log(
             "role",
-            "Role Updated",
+            "Role Update",
             f"Role {after.mention} (`{after.id}`) was updated.",
             fields=[
                 ("Changes", "\n".join(f"• {d}" for d in diffs), False),
@@ -1072,15 +1270,17 @@ class Logs(commands.Cog):
         )
 
     # -----------------------------------------------------------------------
-    # Channel & Thread Events
+    # Channel & Thread Events (Create, Update, Delete)
     # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        if _is_ignored_channel(channel):
+            return
         actor = await self._fetch_audit_actor(channel.guild, discord.AuditLogAction.channel_create, channel.id)
         await self._dispatch_log(
             "channel",
-            "Channel Created",
+            "Channel Create",
             f"Channel {_format_channel(channel)} (`{type(channel).__name__}`) was created.",
             fields=[("Created By", _format_user(actor) if actor else "*Unknown*", True)],
             user_ids=[actor.id if actor else None],
@@ -1090,10 +1290,12 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
+        if _is_ignored_channel(channel):
+            return
         actor = await self._fetch_audit_actor(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
         await self._dispatch_log(
             "channel",
-            "Channel Deleted",
+            "Channel Delete",
             f"Channel `#{channel.name}` (`{channel.id}`) was deleted.",
             fields=[("Deleted By", _format_user(actor) if actor else "*Unknown*", True)],
             user_ids=[actor.id if actor else None],
@@ -1103,6 +1305,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+        if _is_ignored_channel(after):
+            return
         actor = await self._fetch_audit_actor(after.guild, discord.AuditLogAction.channel_update, after.id)
         diffs: list[str] = []
         if before.name != after.name:
@@ -1119,7 +1323,7 @@ class Logs(commands.Cog):
             return
         await self._dispatch_log(
             "channel",
-            "Channel Updated",
+            "Channel Update",
             f"Channel {_format_channel(after)} was updated.",
             fields=[
                 ("Changes", "\n".join(f"• {d}" for d in diffs), False),
@@ -1132,6 +1336,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_thread_create(self, thread: discord.Thread):
+        if _is_ignored_channel(thread):
+            return
         await self._dispatch_log(
             "thread",
             "Thread Created",
@@ -1143,6 +1349,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_thread_delete(self, thread: discord.Thread):
+        if _is_ignored_channel(thread):
+            return
         await self._dispatch_log(
             "thread",
             "Thread Deleted",
@@ -1154,6 +1362,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_thread_update(self, before: discord.Thread, after: discord.Thread):
+        if _is_ignored_channel(after):
+            return
         diffs: list[str] = []
         if before.name != after.name:
             diffs.append(f"Name: `{before.name}` → `{after.name}`")
@@ -1174,36 +1384,78 @@ class Logs(commands.Cog):
         )
 
     # -----------------------------------------------------------------------
-    # Invite & Voice Events
+    # Emoji & Sticker Events (Create, Name Change, Delete)
     # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
-    async def on_invite_create(self, invite: discord.Invite):
-        guild_id = invite.guild.id if invite.guild else None
+    async def on_guild_emojis_update(
+        self,
+        guild: discord.Guild,
+        before: list[discord.Emoji],
+        after: list[discord.Emoji],
+    ):
+        before_ids = {e.id: e for e in before}
+        after_ids = {e.id: e for e in after}
+        added = [e.name for eid, e in after_ids.items() if eid not in before_ids]
+        removed = [e.name for eid, e in before_ids.items() if eid not in after_ids]
+        renamed = [
+            f"`{before_ids[eid].name}` → `{e.name}`"
+            for eid, e in after_ids.items()
+            if eid in before_ids and before_ids[eid].name != e.name
+        ]
+        if added:
+            await self._dispatch_log(
+                "emoji_sticker",
+                "Emoji Create",
+                f"Emoji(s) added in **{guild.name}**: " + ", ".join(f"`:{n}:`" for n in added),
+                guild_id=guild.id,
+                dangerous=False,
+            )
+        if renamed:
+            await self._dispatch_log(
+                "emoji_sticker",
+                "Emoji Name Change",
+                f"Emoji name(s) changed in **{guild.name}**: " + ", ".join(renamed),
+                guild_id=guild.id,
+                dangerous=False,
+            )
+        if removed:
+            await self._dispatch_log(
+                "emoji_sticker",
+                "Emoji Delete",
+                f"Emoji(s) deleted in **{guild.name}**: " + ", ".join(f"`:{n}:`" for n in removed),
+                guild_id=guild.id,
+                dangerous=False,
+            )
+
+    @commands.Cog.listener()
+    async def on_guild_stickers_update(
+        self,
+        guild: discord.Guild,
+        before: list[discord.Sticker],
+        after: list[discord.Sticker],
+    ):
+        before_ids = {s.id: s for s in before}
+        after_ids = {s.id: s for s in after}
+        added = [s.name for sid, s in after_ids.items() if sid not in before_ids]
+        removed = [s.name for sid, s in before_ids.items() if sid not in after_ids]
+        if not (added or removed):
+            return
         await self._dispatch_log(
-            "invite",
-            "Invite Created",
-            f"Invite `{invite.code}` created for {_format_channel(invite.channel)}.",
+            "emoji_sticker",
+            "Server Stickers Updated",
+            f"Sticker list updated in **{guild.name}**.",
             fields=[
-                ("Created By", _format_user(invite.inviter), True),
-                ("Max Uses", f"`{invite.max_uses or 'Unlimited'}`", True),
-                ("Max Age", f"`{invite.max_age or 'Never expires'}`", True),
+                ("Added", ", ".join(f"`{n}`" for n in added) if added else "*None*", True),
+                ("Removed", ", ".join(f"`{n}`" for n in removed) if removed else "*None*", True),
             ],
-            user_ids=[invite.inviter.id if invite.inviter else None],
-            guild_id=guild_id,
+            guild_id=guild.id,
             dangerous=False,
         )
 
-    @commands.Cog.listener()
-    async def on_invite_delete(self, invite: discord.Invite):
-        guild_id = invite.guild.id if invite.guild else None
-        await self._dispatch_log(
-            "invite",
-            "Invite Deleted",
-            f"Invite `{invite.code}` was deleted/revoked in {_format_channel(invite.channel)}.",
-            guild_id=guild_id,
-            dangerous=False,
-        )
+    # -----------------------------------------------------------------------
+    # Voice Events (Join, Leave, Move, State Changes)
+    # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -1212,20 +1464,25 @@ class Logs(commands.Cog):
         before: discord.VoiceState,
         after: discord.VoiceState,
     ):
+        if _is_ignored_member(member):
+            return
+        if _is_ignored_channel(before.channel) and _is_ignored_channel(after.channel):
+            return
+
         guild_id = member.guild.id
         if before.channel != after.channel:
             if before.channel is None and after.channel is not None:
                 msg = f"{_format_user(member)} joined voice channel {_format_channel(after.channel)}."
-                title = "Voice Channel Joined"
+                title = "Voice Channel Join"
             elif before.channel is not None and after.channel is None:
                 msg = f"{_format_user(member)} left voice channel {_format_channel(before.channel)}."
-                title = "Voice Channel Left"
+                title = "Voice Channel Leave"
             else:
                 msg = (
                     f"{_format_user(member)} moved from {_format_channel(before.channel)} "
                     f"to {_format_channel(after.channel)}."
                 )
-                title = "Voice Channel Switched"
+                title = "Voice Channel Move"
             await self._dispatch_log(
                 "voice",
                 title,
@@ -1262,67 +1519,13 @@ class Logs(commands.Cog):
             )
 
     # -----------------------------------------------------------------------
-    # Emoji, Sticker, Webhook, Integration, Scheduled Event & Stage Events
+    # Webhook, Integration, Scheduled Event, Stage & Guild Events
     # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
-    async def on_guild_emojis_update(
-        self,
-        guild: discord.Guild,
-        before: list[discord.Emoji],
-        after: list[discord.Emoji],
-    ):
-        before_ids = {e.id: e for e in before}
-        after_ids = {e.id: e for e in after}
-        added = [e.name for eid, e in after_ids.items() if eid not in before_ids]
-        removed = [e.name for eid, e in before_ids.items() if eid not in after_ids]
-        renamed = [
-            f"`{before_ids[eid].name}` → `{e.name}`"
-            for eid, e in after_ids.items()
-            if eid in before_ids and before_ids[eid].name != e.name
-        ]
-        if not (added or removed or renamed):
-            return
-        await self._dispatch_log(
-            "emoji_sticker",
-            "Server Emojis Updated",
-            f"Emoji list updated in **{guild.name}**.",
-            fields=[
-                ("Added", ", ".join(f"`:{n}:`" for n in added) if added else "*None*", True),
-                ("Removed", ", ".join(f"`:{n}:`" for n in removed) if removed else "*None*", True),
-                ("Renamed", ", ".join(renamed) if renamed else "*None*", False),
-            ],
-            guild_id=guild.id,
-            dangerous=False,
-        )
-
-    @commands.Cog.listener()
-    async def on_guild_stickers_update(
-        self,
-        guild: discord.Guild,
-        before: list[discord.Sticker],
-        after: list[discord.Sticker],
-    ):
-        before_ids = {s.id: s for s in before}
-        after_ids = {s.id: s for s in after}
-        added = [s.name for sid, s in after_ids.items() if sid not in before_ids]
-        removed = [s.name for sid, s in before_ids.items() if sid not in after_ids]
-        if not (added or removed):
-            return
-        await self._dispatch_log(
-            "emoji_sticker",
-            "Server Stickers Updated",
-            f"Sticker list updated in **{guild.name}**.",
-            fields=[
-                ("Added", ", ".join(f"`{n}`" for n in added) if added else "*None*", True),
-                ("Removed", ", ".join(f"`{n}`" for n in removed) if removed else "*None*", True),
-            ],
-            guild_id=guild.id,
-            dangerous=False,
-        )
-
-    @commands.Cog.listener()
     async def on_webhooks_update(self, channel: discord.abc.GuildChannel):
+        if _is_ignored_channel(channel):
+            return
         actor = await self._fetch_audit_actor(channel.guild, discord.AuditLogAction.webhook_create)
         await self._dispatch_log(
             "webhook_integration",
@@ -1368,6 +1571,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_stage_instance_create(self, stage_instance: discord.StageInstance):
+        if _is_ignored_channel(stage_instance.channel):
+            return
         await self._dispatch_log(
             "event_stage",
             "Stage Instance Started",
@@ -1378,6 +1583,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_stage_instance_delete(self, stage_instance: discord.StageInstance):
+        if _is_ignored_channel(stage_instance.channel):
+            return
         await self._dispatch_log(
             "event_stage",
             "Stage Instance Ended",
@@ -1385,10 +1592,6 @@ class Logs(commands.Cog):
             guild_id=stage_instance.guild.id,
             dangerous=False,
         )
-
-    # -----------------------------------------------------------------------
-    # Guild & Bot Lifecycle Events
-    # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
     async def on_guild_update(self, before: discord.Guild, after: discord.Guild):
