@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import math
 import random
+import re
+from collections import Counter
+from dataclasses import dataclass
 from typing import Literal
 
 import discord
@@ -61,85 +66,49 @@ except ImportError:
         emb.set_footer(text="X Management • Minigames")
         return emb
 
-try:
-    import chess as pychess  # type: ignore
-
-    HAS_PYCHESS = True
-except ImportError:
-    pychess = None  # type: ignore
-    HAS_PYCHESS = False
-
 
 MODULE_KEY = "minigame"
+LEADERBOARD_CHANNEL_ID = 1580615117672808509
+MAX_ELO = 5000
+MIN_ELO = 0
+STARTING_ELO = 0
+
 GAME_KEYS = [
-    "rps",
-    "chess",
+    "connect4",
+    "tictactoe",
     "blackjack",
-    "coinflip",
-    "connect4",
-    "connect6",
-    "connect8",
-    "tictactoe",
-    "battleship",
-    "dice",
     "numberguess",
+    "slots",
+    "poker",
+    "coinflip",
 ]
-TWO_PLAYER_ONLY_GAMES = {
-    "rps",
-    "chess",
-    "connect4",
-    "connect6",
-    "connect8",
-    "tictactoe",
-    "battleship",
-}
+TWO_PLAYER_ONLY_GAMES = {"connect4", "tictactoe"}
+
+_LB_LOCK = asyncio.Lock()
 
 
 def _game_title(game: str) -> str:
     return {
-        "rps": "Rock Paper Scissors",
-        "chess": "Chess",
-        "blackjack": "Blackjack",
-        "coinflip": "Coinflip",
-        "connect4": "Connect 4 (6×7)",
-        "connect6": "Connect 6 (9×10 Large)",
-        "connect8": "Connect 8 (11×14 MEGA)",
+        "connect4": "Connect 4",
         "tictactoe": "Tic-Tac-Toe",
-        "battleship": "Battleship (6×6)",
-        "dice": "High-Low Dice (2d6)",
-        "numberguess": "Number Guess (1–100)",
+        "blackjack": "Blackjack",
+        "numberguess": "Number Guess",
+        "slots": "Slots",
+        "poker": "Poker (5-Card Draw)",
+        "coinflip": "Coinflip",
     }.get(game.lower(), game.title())
 
 
-def _normalize_game_key(raw: str | None) -> str | None:
-    if not raw:
-        return None
-    key = raw.strip().lower()
-    aliases = {
-        "rockpaperscissors": "rps",
-        "rock-paper-scissors": "rps",
-        "ttt": "tictactoe",
-        "tic-tac-toe": "tictactoe",
-        "c4": "connect4",
-        "connect-4": "connect4",
-        "c6": "connect6",
-        "connect-6": "connect6",
-        "c8": "connect8",
-        "connect-8": "connect8",
-        "mega": "connect8",
-        "bj": "blackjack",
-        "21": "blackjack",
-        "cf": "coinflip",
-        "flip": "coinflip",
-        "bs": "battleship",
-        "ships": "battleship",
-        "highlow": "dice",
-        "roll": "dice",
-        "ng": "numberguess",
-        "guess": "numberguess",
-    }
-    key = aliases.get(key, key)
-    return key if key in GAME_KEYS else None
+def _game_emoji(game: str) -> str:
+    return {
+        "connect4": "🔴",
+        "tictactoe": "⭕",
+        "blackjack": "🃏",
+        "numberguess": "🔢",
+        "slots": "🎰",
+        "poker": "♠️",
+        "coinflip": "🪙",
+    }.get(game.lower(), "🎮")
 
 
 async def _can_use_minigames(
@@ -151,7 +120,6 @@ async def _can_use_minigames(
         return False, f"The **`{_format_module_display_name(MODULE_KEY)}`** module is currently locked."
     if guild_id is None or await is_server_approved(bot, guild_id):
         return True, None
-    # Permits external / user-installed usage in other servers when module is unlocked
     return True, None
 
 
@@ -176,42 +144,693 @@ async def _safe_send_ephemeral(interaction: discord.Interaction, content: str) -
         pass
 
 
-class BaseMinigameView(discord.ui.View):
-    """Base view with clean timeout handling and rematch / lobby controls."""
+# ---------------------------------------------------------------------------
+# Channel-Backed Stateless Elo & Leaderboard System (Starts at 0 Elo -> 5000 Max)
+# ---------------------------------------------------------------------------
 
-    def __init__(self, p1: discord.abc.User, p2: discord.abc.User | None, game_key: str, timeout: float = 300):
+@dataclass
+class PlayerStats:
+    user_id: int
+    display_label: str
+    elo: int = STARTING_ELO
+    wins: int = 0
+    losses: int = 0
+
+    @property
+    def total_games(self) -> int:
+        return self.wins + self.losses
+
+    @property
+    def win_rate(self) -> float:
+        if self.total_games == 0:
+            return 0.0
+        return (self.wins / self.total_games) * 100.0
+
+
+def _elo_to_rank(elo: int) -> str:
+    elo = max(MIN_ELO, min(MAX_ELO, elo))
+    if elo >= 4400:
+        return "grandmaster"
+    if elo >= 3600:
+        return "master"
+    tiers = [
+        (2800, 3600, "diamond"),
+        (2000, 2800, "platinum"),
+        (1400, 2000, "gold"),
+        (800, 1400, "silver"),
+        (0, 800, "bronze"),
+    ]
+    for low, high, name in tiers:
+        if low <= elo < high:
+            span = (high - low) / 3.0
+            if elo < low + span:
+                div = "1"
+            elif elo < low + 2 * span:
+                div = "2"
+            else:
+                div = "3"
+            return f"{name} {div}"
+    return "bronze 1"
+
+
+def _rank_badge(rank_str: str) -> str:
+    r = rank_str.lower()
+    if r.startswith("grandmaster"):
+        return "👑"
+    if r.startswith("master"):
+        return "🔮"
+    if r.startswith("diamond"):
+        return "💎"
+    if r.startswith("platinum"):
+        return "💠"
+    if r.startswith("gold"):
+        return "🥇"
+    if r.startswith("silver"):
+        return "🥈"
+    return "🥉"
+
+
+def _format_lobby_player_card(stat: PlayerStats, rank_pos: int | None = None) -> str:
+    rank_name = _elo_to_rank(stat.elo)
+    badge = _rank_badge(rank_name)
+    pos_str = f"`#{rank_pos}`" if rank_pos is not None else "`Unranked`"
+    return (
+        f"{badge} **{rank_name.title()}** ({pos_str})\n"
+        f"⚡ **Elo:** `{stat.elo:,} / {MAX_ELO:,}`\n"
+        f"📊 **Record:** `{stat.wins}W - {stat.losses}L` (`{stat.win_rate:.0f}%`)"
+    )
+
+
+def _compute_1v1_elo_deltas(
+    winner_elo: int, loser_elo: int, difficulty_mult: float
+) -> tuple[int, int]:
+    """
+    Zero-start upward Elo curve [0 .. 5000]:
+    - Everyone starts at 0 Elo and climbs upward.
+    - Base K = 48 so early wins move players meaningfully through Bronze/Silver,
+      while upset wins against higher-Elo players and harder modified rulesets
+      yield substantial bonus Elo (up to ~2.25x).
+    - Losses are floored at 0 Elo and scaled gently at low ranks so newcomers aren't stuck.
+    """
+    mult = max(0.85, min(2.35, difficulty_mult))
+    expected_win = 1.0 / (1.0 + math.pow(10.0, (loser_elo - winner_elo) / 450.0))
+
+    # Upward climb boost for lower brackets, tapering gently near 4300+
+    if winner_elo < 1000:
+        climb_factor = 1.25
+    elif winner_elo < 4200:
+        climb_factor = 1.0
+    else:
+        climb_factor = max(0.35, (MAX_ELO - winner_elo) / 800.0)
+
+    k_win = 48.0 * mult * climb_factor
+    raw_gain = max(12, round(k_win * (1.0 - expected_win)))
+
+    # Protect beginners at low Elo from harsh drops while keeping high-rank stakes real
+    rookie_shield = 0.45 if loser_elo < 400 else (0.75 if loser_elo < 1000 else 1.0)
+    k_loss = 34.0 * rookie_shield * (1.0 + (mult - 1.0) * 0.25)
+    raw_loss = max(4, round(k_loss * (1.0 - expected_win))) if loser_elo > 0 else 0
+
+    new_winner = min(MAX_ELO, winner_elo + raw_gain)
+    new_loser = max(MIN_ELO, loser_elo - raw_loss)
+    return new_winner - winner_elo, new_loser - loser_elo
+
+
+def _compute_solo_elo_delta(
+    current_elo: int, won: bool, difficulty_mult: float
+) -> int:
+    """
+    Solo vs. House Elo adjustment starting from 0 Elo:
+    - Winning hard modified solo games grants higher upward Elo.
+    - Losing deducts a smaller amount (floored at 0).
+    """
+    mult = max(0.85, min(2.35, difficulty_mult))
+    if won:
+        climb_factor = 1.2 if current_elo < 800 else (1.0 if current_elo < 3800 else max(0.25, (MAX_ELO - current_elo) / 1200.0))
+        gain = max(8, round(22.0 * mult * climb_factor))
+        return min(MAX_ELO, current_elo + gain) - current_elo
+
+    if current_elo <= 0:
+        return 0
+    rookie_shield = 0.5 if current_elo < 400 else 1.0
+    loss = max(3, round((14.0 * rookie_shield) / max(0.9, mult * 0.85)))
+    return max(MIN_ELO, current_elo - loss) - current_elo
+
+
+_LB_LINE_RE = re.compile(
+    r"^(?:<@!?(?P<uid>\d+)>|(?P<raw_user>.+?))\s*(?:-\s*)?(?P<elo>\d+)\s*elo\b.*?"
+    r"-\s*(?P<wins>\d+)\s*wins?\s*-\s*(?P<losses>\d+)\s*los(?:es|ses)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_leaderboard_text(content: str) -> dict[int, PlayerStats]:
+    stats: dict[int, PlayerStats] = {}
+    for line in content.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _LB_LINE_RE.match(line)
+        if not m:
+            continue
+        uid_str = m.group("uid")
+        if not uid_str:
+            continue
+        uid = int(uid_str)
+        elo = max(MIN_ELO, min(MAX_ELO, int(m.group("elo"))))
+        wins = int(m.group("wins"))
+        losses = int(m.group("losses"))
+        stats[uid] = PlayerStats(
+            user_id=uid,
+            display_label=f"<@{uid}>",
+            elo=elo,
+            wins=wins,
+            losses=losses,
+        )
+    return stats
+
+
+def _render_leaderboard_text(stats_map: dict[int, PlayerStats]) -> str:
+    ordered = sorted(
+        stats_map.values(),
+        key=lambda s: (-s.elo, -s.wins, s.losses, s.user_id),
+    )
+    lines = ["# Leaderboard"]
+    if not ordered:
+        lines.append("*No matches recorded yet. Everyone starts at 0 elo — win games to climb to 5000!*")
+        return "\n".join(lines)
+
+    for entry in ordered[:45]:
+        rank_name = _elo_to_rank(entry.elo)
+        max_tag = " (5k is max)" if entry.elo >= MAX_ELO else ""
+        lines.append(
+            f"<@{entry.user_id}> - {entry.elo} elo{max_tag} - {rank_name} - {entry.wins} wins - {entry.losses} loses"
+        )
+    return "\n".join(lines)
+
+
+async def _get_leaderboard_channel(bot: commands.Bot) -> discord.TextChannel | None:
+    ch = bot.get_channel(LEADERBOARD_CHANNEL_ID)
+    if isinstance(ch, discord.TextChannel):
+        return ch
+    try:
+        fetched = await bot.fetch_channel(LEADERBOARD_CHANNEL_ID)
+        if isinstance(fetched, discord.TextChannel):
+            return fetched
+    except Exception:
+        pass
+    return None
+
+
+async def _load_channel_leaderboard(
+    bot: commands.Bot | None,
+) -> tuple[discord.TextChannel | None, discord.Message | None, dict[int, PlayerStats]]:
+    if bot is None:
+        return None, None, {}
+    channel = await _get_leaderboard_channel(bot)
+    if channel is None:
+        return None, None, {}
+
+    target_msg: discord.Message | None = None
+    merged: dict[int, PlayerStats] = {}
+    try:
+        async for msg in channel.history(limit=25, oldest_first=False):
+            if "# Leaderboard" in msg.content or " elo " in msg.content.lower():
+                parsed = _parse_leaderboard_text(msg.content)
+                for uid, st in parsed.items():
+                    if uid not in merged:
+                        merged[uid] = st
+                if bot.user and msg.author.id == bot.user.id and target_msg is None:
+                    target_msg = msg
+    except Exception:
+        pass
+
+    return channel, target_msg, merged
+
+
+def _get_player_stat_and_rank(
+    stats_map: dict[int, PlayerStats], user_id: int
+) -> tuple[PlayerStats, int | None]:
+    ordered = sorted(
+        stats_map.values(),
+        key=lambda s: (-s.elo, -s.wins, s.losses, s.user_id),
+    )
+    for idx, entry in enumerate(ordered, start=1):
+        if entry.user_id == user_id:
+            return entry, idx
+    return PlayerStats(user_id=user_id, display_label=f"<@{user_id}>", elo=STARTING_ELO), None
+
+
+async def record_match_outcome(
+    bot: commands.Bot | None,
+    winner: discord.abc.User | None,
+    loser: discord.abc.User | None,
+    difficulty_mult: float = 1.0,
+    solo_player: discord.abc.User | None = None,
+    solo_won: bool | None = None,
+) -> str:
+    if bot is None:
+        return ""
+
+    async with _LB_LOCK:
+        channel, target_msg, stats_map = await _load_channel_leaderboard(bot)
+        summary_parts: list[str] = []
+
+        if winner is not None and loser is not None and winner.id != loser.id:
+            w_stat = stats_map.get(winner.id) or PlayerStats(winner.id, f"<@{winner.id}>", elo=STARTING_ELO)
+            l_stat = stats_map.get(loser.id) or PlayerStats(loser.id, f"<@{loser.id}>", elo=STARTING_ELO)
+
+            d_win, d_loss = _compute_1v1_elo_deltas(w_stat.elo, l_stat.elo, difficulty_mult)
+            w_stat.elo = max(MIN_ELO, min(MAX_ELO, w_stat.elo + d_win))
+            w_stat.wins += 1
+
+            l_stat.elo = max(MIN_ELO, min(MAX_ELO, l_stat.elo + d_loss))
+            l_stat.losses += 1
+
+            stats_map[winner.id] = w_stat
+            stats_map[loser.id] = l_stat
+
+            w_rank = _elo_to_rank(w_stat.elo)
+            l_rank = _elo_to_rank(l_stat.elo)
+            summary_parts.append(
+                f"📈 **Elo ({difficulty_mult:.2f}x):** {winner.mention} `+{d_win}` → **{w_stat.elo:,}** ({_rank_badge(w_rank)} {w_rank}) | "
+                f"{loser.mention} `{d_loss}` → **{l_stat.elo:,}** ({_rank_badge(l_rank)} {l_rank})"
+            )
+        elif solo_player is not None and solo_won is not None:
+            p_stat = stats_map.get(solo_player.id) or PlayerStats(solo_player.id, f"<@{solo_player.id}>", elo=STARTING_ELO)
+            delta = _compute_solo_elo_delta(p_stat.elo, solo_won, difficulty_mult)
+            p_stat.elo = max(MIN_ELO, min(MAX_ELO, p_stat.elo + delta))
+            if solo_won:
+                p_stat.wins += 1
+            else:
+                p_stat.losses += 1
+            stats_map[solo_player.id] = p_stat
+            sign = "+" if delta >= 0 else ""
+            p_rank = _elo_to_rank(p_stat.elo)
+            summary_parts.append(
+                f"📈 **Elo ({difficulty_mult:.2f}x):** {solo_player.mention} `{sign}{delta}` → **{p_stat.elo:,}** ({_rank_badge(p_rank)} {p_rank})"
+            )
+
+        if channel is not None and stats_map:
+            rendered = _render_leaderboard_text(stats_map)
+            try:
+                if target_msg is not None:
+                    await target_msg.edit(content=rendered)
+                else:
+                    await channel.send(content=rendered)
+            except discord.HTTPException:
+                pass
+
+        return "\n".join(summary_parts)
+
+
+# ---------------------------------------------------------------------------
+# Game Rule Modifiers & Presets (Modifiable by Player 1 in the Menu)
+# ---------------------------------------------------------------------------
+
+CONNECT_THEMES: dict[str, tuple[str, str, str]] = {
+    "classic": ("🔴", "🟡", "Red vs Yellow"),
+    "neon": ("🔵", "🟠", "Blue vs Orange"),
+    "toxic": ("🟣", "🟢", "Purple vs Green"),
+    "crimson": ("❤️", "💀", "Crimson vs Skull"),
+}
+
+TTT_THEMES: dict[str, tuple[str, str, str]] = {
+    "classic": ("X", "O", "Classic X / O"),
+    "duel": ("⚔️", "🛡️", "Sword vs Shield"),
+    "elements": ("🔥", "❄️", "Fire vs Ice"),
+}
+
+
+@dataclass
+class GameRules:
+    game_key: str
+    modified: bool = False
+    preset_index: int = 0
+    # Connect 4
+    c4_rows: int = 6
+    c4_cols: int = 7
+    c4_target: int = 4
+    c4_theme: str = "classic"
+    # Tic-Tac-Toe
+    ttt_size: int = 3
+    ttt_target: int = 3
+    ttt_theme: str = "classic"
+    # Blackjack
+    bj_target: int = 21
+    bj_dealer_stand: int = 17
+    bj_decks: int = 6
+    # Number Guess
+    ng_max: int = 100
+    ng_attempts: int = 7
+    # Slots
+    slots_reels: int = 3
+    slots_mode: Literal["any", "line"] = "any"
+    # Poker (5-Card Draw)
+    poker_max_discards: int = 3
+    poker_wild_deuces: bool = False
+    # Coinflip
+    cf_best_of: int = 1
+
+    def cycle_preset(self) -> str:
+        """Cycles curated difficulty/size presets for the active game and returns preset label."""
+        g = self.game_key
+        if g == "connect4":
+            presets = [
+                ("Standard (6×7 • Connect 4)", False, 6, 7, 4),
+                ("Large Board (9×10 • Connect 6)", True, 9, 10, 6),
+                ("MEGA Board (11×14 • Connect 8)", True, 11, 14, 8),
+                ("Blitz (5×6 • Connect 3)", True, 5, 6, 3),
+            ]
+            self.preset_index = (self.preset_index + 1) % len(presets)
+            label, mod, r, c, t = presets[self.preset_index]
+            self.modified, self.c4_rows, self.c4_cols, self.c4_target = mod, r, c, t
+            return label
+
+        if g == "tictactoe":
+            presets = [
+                ("Classic (3×3 • 3 in a row)", False, 3, 3),
+                ("Extended (4×4 • 4 in a row)", True, 4, 4),
+                ("Gomoku Arena (5×5 • 4 in a row)", True, 5, 4),
+                ("Grand Grid (5×5 • 5 in a row)", True, 5, 5),
+            ]
+            self.preset_index = (self.preset_index + 1) % len(presets)
+            label, mod, sz, tgt = presets[self.preset_index]
+            self.modified, self.ttt_size, self.ttt_target = mod, sz, tgt
+            return label
+
+        if g == "blackjack":
+            presets = [
+                ("Vegas Standard (21 • Stand 17 • 6 Decks)", False, 21, 17, 6),
+                ("Single-Deck Pro (21 • Stand 17 • 1 Deck)", True, 21, 17, 1),
+                ("High Limit 25 (25 • Stand 20 • 4 Decks)", True, 25, 20, 4),
+                ("Extreme 31 (31 • Stand 25 • 2 Decks)", True, 31, 25, 2),
+            ]
+            self.preset_index = (self.preset_index + 1) % len(presets)
+            label, mod, tgt, st, dk = presets[self.preset_index]
+            self.modified, self.bj_target, self.bj_dealer_stand, self.bj_decks = mod, tgt, st, dk
+            return label
+
+        if g == "numberguess":
+            presets = [
+                ("Standard (1–100 • 7 Guesses)", False, 100, 7),
+                ("Hardcore (1–500 • 8 Guesses)", True, 500, 8),
+                ("Nightmare (1–2,500 • 10 Guesses)", True, 2500, 10),
+                ("Impossible (1–10,000 • 12 Guesses)", True, 10000, 12),
+            ]
+            self.preset_index = (self.preset_index + 1) % len(presets)
+            label, mod, mx, att = presets[self.preset_index]
+            self.modified, self.ng_max, self.ng_attempts = mod, mx, att
+            return label
+
+        if g == "slots":
+            presets = [
+                ("Classic 3-Reel (2+ Match)", False, 3, "any"),
+                ("Pro 3-Reel (Full Line Only)", True, 3, "line"),
+                ("High Roller 4-Reel (Full Line)", True, 4, "line"),
+                ("Mega Jackpot 5-Reel (Full Line)", True, 5, "line"),
+            ]
+            self.preset_index = (self.preset_index + 1) % len(presets)
+            label, mod, reels, mode = presets[self.preset_index]
+            self.modified, self.slots_reels, self.slots_mode = mod, reels, mode  # type: ignore[assignment]
+            return label
+
+        if g == "poker":
+            presets = [
+                ("Classic 5-Card Draw (3 Discards)", False, 3, False),
+                ("Deuces Wild (3 Discards • 2s Wild)", True, 3, True),
+                ("Tight Draw (1 Discard • Standard)", True, 1, False),
+                ("Cold Deal (0 Discards • Pure Luck)", True, 0, False),
+            ]
+            self.preset_index = (self.preset_index + 1) % len(presets)
+            label, mod, disc, wild = presets[self.preset_index]
+            self.modified, self.poker_max_discards, self.poker_wild_deuces = mod, disc, wild
+            return label
+
+        if g == "coinflip":
+            presets = [
+                ("Sudden Death (Best of 1)", False, 1),
+                ("Competitive (Best of 3)", True, 3),
+                ("Championship (Best of 5)", True, 5),
+                ("Marathon (Best of 7)", True, 7),
+            ]
+            self.preset_index = (self.preset_index + 1) % len(presets)
+            label, mod, bo = presets[self.preset_index]
+            self.modified, self.cf_best_of = mod, bo
+            return label
+
+        return "Default"
+
+    def difficulty_multiplier(self) -> float:
+        g = self.game_key
+        if g == "connect4":
+            area_factor = (self.c4_rows * self.c4_cols) / 42.0
+            target_factor = self.c4_target / 4.0
+            return round(max(0.85, min(2.25, 0.45 * area_factor + 0.55 * target_factor)), 2)
+        if g == "tictactoe":
+            size_factor = (self.ttt_size * self.ttt_size) / 9.0
+            target_factor = self.ttt_target / 3.0
+            return round(max(0.9, min(1.95, 0.4 * size_factor + 0.6 * target_factor)), 2)
+        if g == "blackjack":
+            deck_bonus = 1.2 if self.bj_decks == 1 else (0.95 if self.bj_decks >= 8 else 1.0)
+            target_bonus = 1.0 + max(0, self.bj_target - 21) * 0.045
+            return round(max(0.9, min(1.9, deck_bonus * target_bonus)), 2)
+        if g == "numberguess":
+            optimal_tries = max(1.0, math.log2(max(2, self.ng_max)))
+            ratio = optimal_tries / max(1, self.ng_attempts)
+            return round(max(0.85, min(2.25, ratio)), 2)
+        if g == "slots":
+            reel_bonus = 1.0 + (self.slots_reels - 3) * 0.3
+            mode_bonus = 1.4 if self.slots_mode == "line" else 1.0
+            return round(max(0.9, min(2.2, reel_bonus * mode_bonus)), 2)
+        if g == "poker":
+            discard_factor = 1.25 if self.poker_max_discards <= 1 else (0.95 if self.poker_max_discards >= 5 else 1.0)
+            wild_factor = 1.15 if self.poker_wild_deuces else 1.0
+            return round(max(0.9, min(1.85, discard_factor * wild_factor)), 2)
+        if g == "coinflip":
+            return round(1.0 + (self.cf_best_of - 1) * 0.12, 2)
+        return 1.0
+
+    def difficulty_bar(self) -> str:
+        mult = self.difficulty_multiplier()
+        filled = max(1, min(5, round((mult - 0.7) / 0.32)))
+        return "🟥" * filled + "⬛" * (5 - filled) + f" **`{mult:.2f}x`**"
+
+    def summary_text(self) -> str:
+        tag = "Modified" if self.modified else "Default"
+        g = self.game_key
+        if g == "connect4":
+            d1, d2, _ = CONNECT_THEMES.get(self.c4_theme, CONNECT_THEMES["classic"])
+            return f"**{tag}** • `{self.c4_rows}×{self.c4_cols}` grid • Connect **{self.c4_target}** • {d1} vs {d2}"
+        if g == "tictactoe":
+            m1, m2, _ = TTT_THEMES.get(self.ttt_theme, TTT_THEMES["classic"])
+            return f"**{tag}** • `{self.ttt_size}×{self.ttt_size}` grid • **{self.ttt_target}** in a row • `{m1}` vs `{m2}`"
+        if g == "blackjack":
+            return f"**{tag}** • Target `{self.bj_target}` • Dealer stands `{self.bj_dealer_stand}` • `{self.bj_decks}` deck(s)"
+        if g == "numberguess":
+            return f"**{tag}** • Range `1–{self.ng_max:,}` • `{self.ng_attempts}` max guesses"
+        if g == "slots":
+            mode_label = "Full Line Match" if self.slots_mode == "line" else "2+ Matching Symbols"
+            return f"**{tag}** • `{self.slots_reels}` reels • `{mode_label}`"
+        if g == "poker":
+            wild = "Deuces Wild" if self.poker_wild_deuces else "Standard Deck"
+            return f"**{tag}** • Max `{self.poker_max_discards}` discards • `{wild}`"
+        if g == "coinflip":
+            return f"**{tag}** • Best of `{self.cf_best_of}`"
+        return f"**{tag}**"
+
+
+class RuleModifierModal(discord.ui.Modal):
+    def __init__(self, lobby: "MinigameLobbyView", game_key: str):
+        super().__init__(title=f"Customize {_game_title(game_key)}")
+        self.lobby = lobby
+        self.game_key = game_key
+        r = lobby.rules
+
+        if game_key == "connect4":
+            self.f1 = discord.ui.TextInput(label="Rows (4–12)", default=str(r.c4_rows), max_length=2)
+            self.f2 = discord.ui.TextInput(label="Columns / Slots Wide (4–14)", default=str(r.c4_cols), max_length=2)
+            self.f3 = discord.ui.TextInput(label="Tokens in a Row to Win (3–10)", default=str(r.c4_target), max_length=2)
+            self.f4 = discord.ui.TextInput(
+                label="Disc Theme: classic, neon, toxic, crimson",
+                default=r.c4_theme,
+                max_length=12,
+            )
+            self.add_item(self.f1)
+            self.add_item(self.f2)
+            self.add_item(self.f3)
+            self.add_item(self.f4)
+        elif game_key == "tictactoe":
+            self.f1 = discord.ui.TextInput(label="Grid Size (3 to 5 for 3x3–5x5)", default=str(r.ttt_size), max_length=1)
+            self.f2 = discord.ui.TextInput(label="In-a-Row Needed to Win (3–5)", default=str(r.ttt_target), max_length=1)
+            self.f3 = discord.ui.TextInput(
+                label="Mark Theme: classic, duel, elements",
+                default=r.ttt_theme,
+                max_length=12,
+            )
+            self.add_item(self.f1)
+            self.add_item(self.f2)
+            self.add_item(self.f3)
+        elif game_key == "blackjack":
+            self.f1 = discord.ui.TextInput(label="Target Score (15–31, default 21)", default=str(r.bj_target), max_length=2)
+            self.f2 = discord.ui.TextInput(label="Dealer Stands On (12–25, default 17)", default=str(r.bj_dealer_stand), max_length=2)
+            self.f3 = discord.ui.TextInput(label="Number of Decks (1–8, default 6)", default=str(r.bj_decks), max_length=1)
+            self.add_item(self.f1)
+            self.add_item(self.f2)
+            self.add_item(self.f3)
+        elif game_key == "numberguess":
+            self.f1 = discord.ui.TextInput(label="Max Number (10–10000, default 100)", default=str(r.ng_max), max_length=5)
+            self.f2 = discord.ui.TextInput(label="Max Guesses Allowed (3–20, default 7)", default=str(r.ng_attempts), max_length=2)
+            self.add_item(self.f1)
+            self.add_item(self.f2)
+        elif game_key == "slots":
+            self.f1 = discord.ui.TextInput(label="Number of Reels (3–5, default 3)", default=str(r.slots_reels), max_length=1)
+            self.f2 = discord.ui.TextInput(label="Win Mode: 'any' (2+) or 'line' (all match)", default=r.slots_mode, max_length=10)
+            self.add_item(self.f1)
+            self.add_item(self.f2)
+        elif game_key == "poker":
+            self.f1 = discord.ui.TextInput(label="Max Discards Allowed (0–5, default 3)", default=str(r.poker_max_discards), max_length=1)
+            self.f2 = discord.ui.TextInput(label="Wild Deuces? ('yes' or 'no')", default="yes" if r.poker_wild_deuces else "no", max_length=5)
+            self.add_item(self.f1)
+            self.add_item(self.f2)
+        elif game_key == "coinflip":
+            self.f1 = discord.ui.TextInput(label="Best-of Rounds (1, 3, 5, 7, or 9)", default=str(r.cf_best_of), max_length=1)
+            self.add_item(self.f1)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.lobby.p1.id:
+            await _safe_send_ephemeral(interaction, "Only Player 1 can modify rules.")
+            return
+
+        r = GameRules(game_key=self.game_key, modified=True)
+        try:
+            if self.game_key == "connect4":
+                rows = int(self.f1.value.strip())
+                cols = int(self.f2.value.strip())
+                target = int(self.f3.value.strip())
+                theme = self.f4.value.strip().lower()
+                if not (4 <= rows <= 12 and 4 <= cols <= 14):
+                    raise ValueError("Rows must be `4–12` and Columns `4–14`.")
+                max_possible = max(rows, cols)
+                if not (3 <= target <= min(10, max_possible)):
+                    raise ValueError(f"Tokens in a row must be between `3` and `{min(10, max_possible)}`.")
+                if theme not in CONNECT_THEMES:
+                    raise ValueError(f"Theme must be one of: `{', '.join(CONNECT_THEMES)}`.")
+                r.c4_rows, r.c4_cols, r.c4_target, r.c4_theme = rows, cols, target, theme
+
+            elif self.game_key == "tictactoe":
+                size = int(self.f1.value.strip())
+                target = int(self.f2.value.strip())
+                theme = self.f3.value.strip().lower()
+                if not (3 <= size <= 5):
+                    raise ValueError("Grid size must be `3`, `4`, or `5`.")
+                if not (3 <= target <= size):
+                    raise ValueError(f"In-a-row target must be between `3` and `{size}`.")
+                if theme not in TTT_THEMES:
+                    raise ValueError(f"Theme must be one of: `{', '.join(TTT_THEMES)}`.")
+                r.ttt_size, r.ttt_target, r.ttt_theme = size, target, theme
+
+            elif self.game_key == "blackjack":
+                target = int(self.f1.value.strip())
+                stand = int(self.f2.value.strip())
+                decks = int(self.f3.value.strip())
+                if not (15 <= target <= 31):
+                    raise ValueError("Target score must be `15–31`.")
+                if not (12 <= stand <= target - 1):
+                    raise ValueError(f"Dealer stand must be between `12` and `{target - 1}`.")
+                if not (1 <= decks <= 8):
+                    raise ValueError("Decks must be `1–8`.")
+                r.bj_target, r.bj_dealer_stand, r.bj_decks = target, stand, decks
+
+            elif self.game_key == "numberguess":
+                ng_max = int(self.f1.value.strip())
+                attempts = int(self.f2.value.strip())
+                if not (10 <= ng_max <= 10000):
+                    raise ValueError("Max number must be `10–10000`.")
+                if not (3 <= attempts <= 20):
+                    raise ValueError("Attempts must be `3–20`.")
+                r.ng_max, r.ng_attempts = ng_max, attempts
+
+            elif self.game_key == "slots":
+                reels = int(self.f1.value.strip())
+                mode = self.f2.value.strip().lower()
+                if not (3 <= reels <= 5):
+                    raise ValueError("Reels must be `3–5`.")
+                if mode not in {"any", "line"}:
+                    raise ValueError("Win mode must be `any` or `line`.")
+                r.slots_reels, r.slots_mode = reels, mode  # type: ignore[assignment]
+
+            elif self.game_key == "poker":
+                disc = int(self.f1.value.strip())
+                wild_raw = self.f2.value.strip().lower()
+                if not (0 <= disc <= 5):
+                    raise ValueError("Max discards must be `0–5`.")
+                if wild_raw not in {"yes", "no", "true", "false", "on", "off"}:
+                    raise ValueError("Wild deuces must be `yes` or `no`.")
+                r.poker_max_discards = disc
+                r.poker_wild_deuces = wild_raw in {"yes", "true", "on"}
+
+            elif self.game_key == "coinflip":
+                bo = int(self.f1.value.strip())
+                if bo not in {1, 3, 5, 7, 9}:
+                    raise ValueError("Best-of rounds must be `1`, `3`, `5`, `7`, or `9`.")
+                r.cf_best_of = bo
+
+        except ValueError as exc:
+            await _safe_send_ephemeral(interaction, f"Invalid setting: {exc}")
+            return
+
+        self.lobby.rules = r
+        self.lobby._rebuild_ui()
+        await interaction.response.edit_message(embed=self.lobby.build_embed(), view=self.lobby)
+
+
+# ---------------------------------------------------------------------------
+# Base Minigame View (Timeout + Rematch + Menu Return)
+# ---------------------------------------------------------------------------
+
+class BaseMinigameView(discord.ui.View):
+    def __init__(
+        self,
+        bot: commands.Bot | None,
+        p1: discord.abc.User,
+        p2: discord.abc.User | None,
+        rules: GameRules,
+        timeout: float = 360,
+    ):
         super().__init__(timeout=timeout)
+        self.bot = bot
         self.p1 = p1
         self.p2 = p2
-        self.game_key = game_key
+        self.rules = rules
         self.message: discord.Message | None = None
 
-    def _disable_all_game_buttons(self):
+    def _disable_game_buttons(self):
         for child in self.children:
-            if isinstance(child, discord.ui.Button) and child.custom_id not in {"mg_rematch", "mg_back_lobby"}:
+            if isinstance(child, discord.ui.Button) and child.custom_id not in {"mg_rematch", "mg_menu"}:
                 child.disabled = True
 
-    def _attach_postgame_buttons(self, row: int = 4):
-        self._disable_all_game_buttons()
-        rematch_btn = discord.ui.Button(
+    def _attach_postgame_controls(self, row: int = 4):
+        self._disable_game_buttons()
+        rematch = discord.ui.Button(
             label="Play Again",
             emoji="🔁",
             style=discord.ButtonStyle.success,
             custom_id="mg_rematch",
             row=row,
         )
-        rematch_btn.callback = self._on_rematch
-        self.add_item(rematch_btn)
+        rematch.callback = self._on_rematch
+        self.add_item(rematch)
 
-        lobby_btn = discord.ui.Button(
+        back = discord.ui.Button(
             label="Game Menu",
             emoji="🎮",
             style=discord.ButtonStyle.secondary,
-            custom_id="mg_back_lobby",
+            custom_id="mg_menu",
             row=row,
         )
-        lobby_btn.callback = self._on_back_to_lobby
-        self.add_item(lobby_btn)
+        back.callback = self._on_menu
+        self.add_item(back)
 
     async def _on_rematch(self, interaction: discord.Interaction):
         allowed = {self.p1.id} | ({self.p2.id} if self.p2 else set())
@@ -219,14 +838,15 @@ class BaseMinigameView(discord.ui.View):
             await _safe_send_ephemeral(interaction, "Only players from this match can start a rematch.")
             return
         self.stop()
-        await _launch_game_on_message(interaction, self.p1, self.p2, self.game_key)
+        await _launch_game_on_message(interaction, self.bot, self.p1, self.p2, self.rules)
 
-    async def _on_back_to_lobby(self, interaction: discord.Interaction):
+    async def _on_menu(self, interaction: discord.Interaction):
         if interaction.user.id != self.p1.id:
-            await _safe_send_ephemeral(interaction, f"Only Player 1 ({self.p1.mention}) can return to the game menu.")
+            await _safe_send_ephemeral(interaction, f"Only Player 1 ({self.p1.mention}) can return to the menu.")
             return
         self.stop()
-        lobby = MinigameLobbyView(p1=self.p1, p2=self.p2)
+        _, _, stats_map = await _load_channel_leaderboard(self.bot)
+        lobby = MinigameLobbyView(bot=self.bot, p1=self.p1, p2=self.p2, stats_cache=stats_map)
         await interaction.response.edit_message(embed=lobby.build_embed(), view=lobby)
         lobby.message = interaction.message
 
@@ -242,762 +862,178 @@ class BaseMinigameView(discord.ui.View):
 
 
 # ---------------------------------------------------------------------------
-# 1. Rock Paper Scissors (Concrete P1 -> P2 Turn Flow)
+# 1. Connect 4 (Modifiable Rows, Columns, Tokens in a Row, & Disc Theme)
 # ---------------------------------------------------------------------------
 
-RPS_MOVES = {
-    "rock": "🪨 Rock",
-    "paper": "📄 Paper",
-    "scissors": "✂️ Scissors",
-}
-RPS_BEATS = {
-    "rock": "scissors",
-    "paper": "rock",
-    "scissors": "paper",
-}
+COL_ICONS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟", "🇦", "🇧", "🇨", "🇩"]
 
 
-class RPSPrivateChoiceView(discord.ui.View):
-    def __init__(self, match: "RPSMatchView", player: discord.abc.User, is_p1: bool):
-        super().__init__(timeout=120)
-        self.match = match
-        self.player = player
-        self.is_p1 = is_p1
+class ConnectColumnButton(discord.ui.Button["ConnectGameView"]):
+    def __init__(self, col: int):
+        super().__init__(label=str(col + 1), style=discord.ButtonStyle.secondary, row=col // 5)
+        self.col = col
 
-    async def _pick(self, interaction: discord.Interaction, move: str):
-        if interaction.user.id != self.player.id:
-            await _safe_send_ephemeral(interaction, "This move selection belongs to another player.")
-            return
-
-        if self.match.phase == "done":
+    async def callback(self, interaction: discord.Interaction):
+        view = self.view
+        assert view is not None
+        if view.finished:
             await _safe_send_ephemeral(interaction, "This match has already ended.")
             return
+        if interaction.user.id != view.current_player.id:
+            await _safe_send_ephemeral(interaction, f"It is {view.current_player.mention}'s turn.")
+            return
 
-        if self.is_p1:
-            if self.match.phase != "p1_turn":
-                await _safe_send_ephemeral(interaction, "You have already locked in your choice.")
-                return
-            self.match.p1_move = move
-            self.match.phase = "p2_turn"
-            await interaction.response.send_message(
-                f"You chose **{RPS_MOVES[move]}**. It is now {self.match.p2.mention}'s turn.",
-                ephemeral=True,
+        landed_row = None
+        for r in range(view.rows - 1, -1, -1):
+            if view.grid[r][self.col] is None:
+                view.grid[r][self.col] = view.current_disc
+                landed_row = r
+                break
+
+        if landed_row is None:
+            await _safe_send_ephemeral(interaction, f"Column {self.col + 1} is full.")
+            return
+
+        view.last_drop = (landed_row, self.col)
+        if view.grid[0][self.col] is not None:
+            self.disabled = True
+
+        if view.check_connect(landed_row, self.col, view.current_disc):
+            view.finished = True
+            winner = view.current_player
+            loser = view.p2 if winner.id == view.p1.id else view.p1
+            elo_note = await record_match_outcome(
+                view.bot, winner=winner, loser=loser, difficulty_mult=view.rules.difficulty_multiplier()
             )
-        else:
-            if self.match.phase != "p2_turn":
-                await _safe_send_ephemeral(interaction, "Wait for Player 1 to finish their turn first.")
-                return
-            self.match.p2_move = move
-            self.match.phase = "done"
-            await interaction.response.send_message(
-                f"You chose **{RPS_MOVES[move]}**. Final result posted!",
-                ephemeral=True,
+            view._attach_postgame_controls(row=(view.cols - 1) // 5 + 1)
+            await interaction.response.edit_message(
+                embed=make_embed(
+                    f"{view.disc1} Connect {view.target} — Winner!",
+                    f"🏆 {winner.mention} ({view.current_disc}) connected **{view.target}** in a row!\n"
+                    f"{elo_note}\n\n{view.render_grid()}",
+                    XM_SUCCESS,
+                ),
+                view=view,
             )
+            return
 
-        for child in self.children:
-            if isinstance(child, discord.ui.Button):
-                child.disabled = True
-        self.stop()
-        await self.match.refresh_message()
+        if all(view.grid[0][c] is not None for c in range(view.cols)):
+            view.finished = True
+            view._attach_postgame_controls(row=(view.cols - 1) // 5 + 1)
+            await interaction.response.edit_message(
+                embed=make_embed(
+                    f"{view.disc1} Connect {view.target} — Draw",
+                    f"🤝 Board is full! No Elo changed.\n\n{view.render_grid()}",
+                    XM_WARNING,
+                ),
+                view=view,
+            )
+            return
 
-    @discord.ui.button(label="Rock", emoji="🪨", style=discord.ButtonStyle.secondary)
-    async def pick_rock(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._pick(interaction, "rock")
-
-    @discord.ui.button(label="Paper", emoji="📄", style=discord.ButtonStyle.secondary)
-    async def pick_paper(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._pick(interaction, "paper")
-
-    @discord.ui.button(label="Scissors", emoji="✂️", style=discord.ButtonStyle.secondary)
-    async def pick_scissors(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._pick(interaction, "scissors")
+        view.p1_turn = not view.p1_turn
+        await interaction.response.edit_message(embed=view.build_embed(), view=view)
 
 
-class RPSMatchView(BaseMinigameView):
-    def __init__(self, p1: discord.abc.User, p2: discord.abc.User):
-        super().__init__(p1, p2, "rps", timeout=300)
+class ConnectGameView(BaseMinigameView):
+    def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User, rules: GameRules):
+        super().__init__(bot, p1, p2, rules, timeout=900)
         self.p2: discord.abc.User = p2
-        self.p1_move: str | None = None
-        self.p2_move: str | None = None
-        self.phase: Literal["p1_turn", "p2_turn", "done"] = "p1_turn"
-
-    def build_embed(self) -> discord.Embed:
-        rules_line = "*Rules: Player 1 picks secretly first, then Player 2 takes their turn.*"
-        if self.phase == "p1_turn":
-            return make_embed(
-                "🪨📄✂️ Rock Paper Scissors — Player 1's Turn",
-                f"**Player 1:** {self.p1.mention} *(Turn active)*\n"
-                f"**Player 2:** {self.p2.mention} *(Waiting for P1)*\n\n"
-                f"Click **Choose Move** to lock in your pick secretly.\n{rules_line}",
-                XM_PRIMARY,
-            )
-        if self.phase == "p2_turn":
-            return make_embed(
-                "🪨📄✂️ Rock Paper Scissors — Player 2's Turn",
-                f"**Player 1:** {self.p1.mention} *(Locked in ✅)*\n"
-                f"**Player 2:** {self.p2.mention} *(Turn active)*\n\n"
-                f"{self.p2.mention}, click **Choose Move** to pick secretly.\n{rules_line}",
-                XM_WARNING,
-            )
-
-        assert self.p1_move and self.p2_move
-        m1 = RPS_MOVES[self.p1_move]
-        m2 = RPS_MOVES[self.p2_move]
-        if self.p1_move == self.p2_move:
-            result = f"🤝 **Draw!** Both players selected {m1}."
-            color = XM_WARNING
-        elif RPS_BEATS[self.p1_move] == self.p2_move:
-            result = f"🏆 **{self.p1.mention} wins!** {m1} beats {m2}."
-            color = XM_SUCCESS
-        else:
-            result = f"🏆 **{self.p2.mention} wins!** {m2} beats {m1}."
-            color = XM_SUCCESS
-
-        return make_embed(
-            "🪨📄✂️ Rock Paper Scissors — Match Complete",
-            f"**{self.p1.display_name}:** {m1}\n"
-            f"**{self.p2.display_name}:** {m2}\n\n"
-            f"{result}",
-            color,
-        )
-
-    async def refresh_message(self):
-        if self.message is None:
-            return
-        if self.phase == "done":
-            self._attach_postgame_buttons(row=1)
-        try:
-            await self.message.edit(embed=self.build_embed(), view=self)
-        except discord.HTTPException:
-            pass
-
-    @discord.ui.button(label="Choose Move", style=discord.ButtonStyle.primary, row=0)
-    async def choose_move_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid = interaction.user.id
-        if self.phase == "p1_turn":
-            if uid != self.p1.id:
-                await _safe_send_ephemeral(interaction, f"It is {self.p1.mention}'s turn first.")
-                return
-            await interaction.response.send_message(
-                "Select your move (only visible to you):",
-                view=RPSPrivateChoiceView(self, self.p1, is_p1=True),
-                ephemeral=True,
-            )
-        elif self.phase == "p2_turn":
-            if uid != self.p2.id:
-                await _safe_send_ephemeral(interaction, f"It is {self.p2.mention}'s turn now.")
-                return
-            await interaction.response.send_message(
-                "Select your move (only visible to you):",
-                view=RPSPrivateChoiceView(self, self.p2, is_p1=False),
-                ephemeral=True,
-            )
-        else:
-            await _safe_send_ephemeral(interaction, "This match is finished.")
-
-
-# ---------------------------------------------------------------------------
-# 2. Coinflip (Concrete Call & Flip Rules)
-# ---------------------------------------------------------------------------
-
-class CoinflipView(BaseMinigameView):
-    def __init__(self, p1: discord.abc.User, p2: discord.abc.User | None):
-        super().__init__(p1, p2, "coinflip", timeout=180)
-        self.p1_call: Literal["heads", "tails"] | None = None
-        self.p2_call: Literal["heads", "tails"] | None = None
-        self.outcome: Literal["heads", "tails"] | None = None
-
-    def build_embed(self) -> discord.Embed:
-        if self.outcome is not None:
-            landed = "Heads" if self.outcome == "heads" else "Tails"
-            lines = [f"🪙 **Outcome:** **{landed}**"]
-            if self.p1_call:
-                res1 = "✅ Correct" if self.p1_call == self.outcome else "❌ Missed"
-                lines.append(f"**{self.p1.display_name}:** `{self.p1_call.title()}` — {res1}")
-            if self.p2 and self.p2_call:
-                res2 = "✅ Correct" if self.p2_call == self.outcome else "❌ Missed"
-                lines.append(f"**{self.p2.display_name}:** `{self.p2_call.title()}` — {res2}")
-            return make_embed("🪙 Coinflip Result", "\n".join(lines), XM_SUCCESS)
-
-        if self.p2 is None:
-            return make_embed(
-                "🪙 Coinflip (Solo)",
-                f"**Player:** {self.p1.mention}\nChoose **Heads** or **Tails** to flip the coin.",
-                XM_PRIMARY,
-            )
-
-        if self.p1_call is None:
-            return make_embed(
-                "🪙 Coinflip — Player 1's Call",
-                f"**Player 1:** {self.p1.mention} *(Your turn to call)*\n"
-                f"**Player 2:** {self.p2.mention} *(Calls next and flips)*",
-                XM_PRIMARY,
-            )
-
-        return make_embed(
-            "🪙 Coinflip — Player 2's Call & Flip",
-            f"**Player 1:** {self.p1.mention} called **`{self.p1_call.title()}`**\n"
-            f"**Player 2:** {self.p2.mention} — choose **Heads** or **Tails** to flip!",
-            XM_WARNING,
-        )
-
-    async def _call_side(self, interaction: discord.Interaction, side: Literal["heads", "tails"]):
-        uid = interaction.user.id
-        if self.outcome is not None:
-            await _safe_send_ephemeral(interaction, "This coinflip is already complete.")
-            return
-
-        if self.p2 is None:
-            if uid != self.p1.id:
-                await _safe_send_ephemeral(interaction, "Only the player who started this flip can call it.")
-                return
-            self.p1_call = side
-            self.outcome = random.choice(["heads", "tails"])
-        elif self.p1_call is None:
-            if uid != self.p1.id:
-                await _safe_send_ephemeral(interaction, f"Waiting for {self.p1.mention} to call first.")
-                return
-            self.p1_call = side
-            await interaction.response.edit_message(embed=self.build_embed(), view=self)
-            return
-        else:
-            if uid != self.p2.id:
-                await _safe_send_ephemeral(interaction, f"Waiting for {self.p2.mention} to call and flip.")
-                return
-            self.p2_call = side
-            self.outcome = random.choice(["heads", "tails"])
-
-        self._attach_postgame_buttons(row=1)
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="Heads", style=discord.ButtonStyle.primary, row=0)
-    async def heads_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._call_side(interaction, "heads")
-
-    @discord.ui.button(label="Tails", style=discord.ButtonStyle.secondary, row=0)
-    async def tails_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._call_side(interaction, "tails")
-
-
-# ---------------------------------------------------------------------------
-# 3. Blackjack (Concrete 6-Deck Shoe, Hit / Stand / Double Down)
-# ---------------------------------------------------------------------------
-
-SUITS = ["♠", "♥", "♦", "♣"]
-RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
-
-
-def _new_shoe(decks: int = 6) -> list[str]:
-    shoe = [f"{r}{s}" for _ in range(decks) for s in SUITS for r in RANKS]
-    random.shuffle(shoe)
-    return shoe
-
-
-def _score_hand(hand: list[str]) -> tuple[int, bool]:
-    total = 0
-    aces = 0
-    for card in hand:
-        rank = card[:-1]
-        if rank in {"J", "Q", "K"}:
-            total += 10
-        elif rank == "A":
-            total += 11
-            aces += 1
-        else:
-            total += int(rank)
-    while total > 21 and aces > 0:
-        total -= 10
-        aces -= 1
-    is_soft = aces > 0 and total <= 21
-    return total, is_soft
-
-
-class BlackjackView(BaseMinigameView):
-    def __init__(self, p1: discord.abc.User, p2: discord.abc.User | None):
-        super().__init__(p1, p2, "blackjack", timeout=300)
-        self.shoe = _new_shoe(6)
-        self.p1_hand = [self._draw(), self._draw()]
-        self.p1_done = False
-        self.p1_doubled = False
-
-        self.p2_hand = [self._draw(), self._draw()] if p2 else []
-        self.p2_done = False if p2 else True
-        self.p2_doubled = False
-
-        self.dealer_hand = [self._draw(), self._draw()] if not p2 else []
-        self.turn_user_id: int | None = p1.id
+        self.rows = rules.c4_rows
+        self.cols = rules.c4_cols
+        self.target = rules.c4_target
+        self.disc1, self.disc2, _ = CONNECT_THEMES.get(rules.c4_theme, CONNECT_THEMES["classic"])
+        self.grid: list[list[str | None]] = [[None for _ in range(self.cols)] for _ in range(self.rows)]
+        self.p1_turn = True
         self.finished = False
-        self.summary = ""
+        self.last_drop: tuple[int, int] | None = None
 
-        if _score_hand(self.p1_hand)[0] == 21:
-            self._finish_player_turn("p1")
-        self._sync_button_states()
+        for c in range(self.cols):
+            self.add_item(ConnectColumnButton(c))
 
-    def _draw(self) -> str:
-        if not self.shoe:
-            self.shoe = _new_shoe(6)
-        return self.shoe.pop()
+        forfeit_btn = discord.ui.Button(
+            label="Forfeit",
+            emoji="🏳️",
+            style=discord.ButtonStyle.danger,
+            row=(self.cols - 1) // 5 + 1,
+        )
+        forfeit_btn.callback = self._on_forfeit
+        self.add_item(forfeit_btn)
 
-    def _fmt(self, hand: list[str], hide_hole: bool = False, doubled: bool = False) -> str:
-        if hide_hole and len(hand) >= 2:
-            return f"`{hand[0]}` `[??]`"
-        total, soft = _score_hand(hand)
-        suffix = f" ({total}{' soft' if soft else ''})"
-        if total > 21:
-            suffix += " **BUST**"
-        elif len(hand) == 2 and total == 21:
-            suffix += " **BLACKJACK**"
-        if doubled:
-            suffix += " [2x]"
-        return " ".join(f"`{c}`" for c in hand) + suffix
-
-    def _resolve_match(self):
-        if self.p2 is None:
-            while _score_hand(self.dealer_hand)[0] < 17:
-                self.dealer_hand.append(self._draw())
-            t1, _ = _score_hand(self.p1_hand)
-            td, _ = _score_hand(self.dealer_hand)
-            if t1 > 21:
-                self.summary = f"💥 {self.p1.mention} busted with `{t1}`. Dealer wins with `{td}`."
-            elif td > 21 or t1 > td:
-                self.summary = f"🏆 **{self.p1.mention} wins!** (`{t1}` vs Dealer `{td}`)"
-            elif td > t1:
-                self.summary = f"Dealer wins (`{td}` vs `{t1}`)."
-            else:
-                self.summary = f"🤝 **Push (Tie)** at `{t1}`."
-        else:
-            t1, _ = _score_hand(self.p1_hand)
-            t2, _ = _score_hand(self.p2_hand)
-            assert self.p2 is not None
-            if t1 > 21 and t2 > 21:
-                self.summary = f"💥 Both players busted (`{t1}` & `{t2}`). No winner."
-            elif t1 > 21:
-                self.summary = f"🏆 **{self.p2.mention} wins!** {self.p1.mention} busted (`{t1}` vs `{t2}`)."
-            elif t2 > 21:
-                self.summary = f"🏆 **{self.p1.mention} wins!** {self.p2.mention} busted (`{t2}` vs `{t1}`)."
-            elif t1 > t2:
-                self.summary = f"🏆 **{self.p1.mention} wins!** (`{t1}` vs `{t2}`)"
-            elif t2 > t1:
-                self.summary = f"🏆 **{self.p2.mention} wins!** (`{t2}` vs `{t1}`)"
-            else:
-                self.summary = f"🤝 **Tie game!** Both finished with `{t1}`."
-
-        self.turn_user_id = None
-        self.finished = True
-        self._attach_postgame_buttons(row=1)
-
-    def _finish_player_turn(self, which: Literal["p1", "p2"]):
-        if which == "p1":
-            self.p1_done = True
-            if self.p2 is not None:
-                if _score_hand(self.p2_hand)[0] == 21:
-                    self.p2_done = True
-                    self._resolve_match()
-                else:
-                    self.turn_user_id = self.p2.id
-            else:
-                self._resolve_match()
-        else:
-            self.p2_done = True
-            self._resolve_match()
-
-    def _can_double_current(self) -> bool:
-        if self.finished or self.turn_user_id is None:
-            return False
-        if self.turn_user_id == self.p1.id and len(self.p1_hand) == 2 and not self.p1_doubled:
-            return _score_hand(self.p1_hand)[0] in {9, 10, 11}
-        if self.p2 and self.turn_user_id == self.p2.id and len(self.p2_hand) == 2 and not self.p2_doubled:
-            return _score_hand(self.p2_hand)[0] in {9, 10, 11}
-        return False
-
-    def _sync_button_states(self):
-        can_dbl = self._can_double_current()
-        for child in self.children:
-            if isinstance(child, discord.ui.Button) and child.custom_id not in {"mg_rematch", "mg_back_lobby"}:
-                if self.finished:
-                    child.disabled = True
-                elif child.custom_id == "bj_double":
-                    child.disabled = not can_dbl
-                else:
-                    child.disabled = False
-
-    def build_embed(self) -> discord.Embed:
-        if self.p2 is None:
-            body = (
-                f"**{self.p1.display_name}:** {self._fmt(self.p1_hand, doubled=self.p1_doubled)}\n"
-                f"**Dealer:** {self._fmt(self.dealer_hand, hide_hole=not self.finished)}"
-            )
-        else:
-            p1_tag = " *(Turn)*" if not self.p1_done and self.turn_user_id == self.p1.id else " *(Done)*"
-            p2_tag = (
-                " *(Turn)*"
-                if not self.p2_done and self.turn_user_id == self.p2.id
-                else (" *(Waiting)*" if not self.p1_done else " *(Done)*")
-            )
-            body = (
-                f"**{self.p1.display_name}{p1_tag}:** {self._fmt(self.p1_hand, doubled=self.p1_doubled)}\n"
-                f"**{self.p2.display_name}{p2_tag}:** {self._fmt(self.p2_hand, doubled=self.p2_doubled)}"
-            )
-
-        rules_note = "*Rules: Closest to 21 without busting. Double Down available on 9–11 with 2 cards.*"
+    async def _on_forfeit(self, interaction: discord.Interaction):
         if self.finished:
-            return make_embed("🃏 Blackjack — Final", f"{body}\n\n{self.summary}", XM_SUCCESS)
-        return make_embed(
-            "🃏 Blackjack",
-            f"{body}\n\n**Active Turn:** <@{self.turn_user_id}>\n{rules_note}",
-            XM_PRIMARY,
+            await _safe_send_ephemeral(interaction, "This match is already over.")
+            return
+        if interaction.user.id not in {self.p1.id, self.p2.id}:
+            await _safe_send_ephemeral(interaction, "Only players in this match can forfeit.")
+            return
+        self.finished = True
+        loser = interaction.user
+        winner = self.p2 if loser.id == self.p1.id else self.p1
+        elo_note = await record_match_outcome(
+            self.bot, winner=winner, loser=loser, difficulty_mult=self.rules.difficulty_multiplier()
         )
-
-    @discord.ui.button(label="Hit", style=discord.ButtonStyle.success, custom_id="bj_hit", row=0)
-    async def hit_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.finished or self.turn_user_id is None:
-            await _safe_send_ephemeral(interaction, "This Blackjack hand is over.")
-            return
-        if interaction.user.id != self.turn_user_id:
-            await _safe_send_ephemeral(interaction, f"Wait for <@{self.turn_user_id}>'s turn.")
-            return
-
-        if self.turn_user_id == self.p1.id:
-            self.p1_hand.append(self._draw())
-            score, _ = _score_hand(self.p1_hand)
-            if score >= 21:
-                self._finish_player_turn("p1")
-        else:
-            assert self.p2 is not None
-            self.p2_hand.append(self._draw())
-            score, _ = _score_hand(self.p2_hand)
-            if score >= 21:
-                self._finish_player_turn("p2")
-
-        self._sync_button_states()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="Stand", style=discord.ButtonStyle.secondary, custom_id="bj_stand", row=0)
-    async def stand_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.finished or self.turn_user_id is None:
-            await _safe_send_ephemeral(interaction, "This Blackjack hand is over.")
-            return
-        if interaction.user.id != self.turn_user_id:
-            await _safe_send_ephemeral(interaction, f"Wait for <@{self.turn_user_id}>'s turn.")
-            return
-
-        if self.turn_user_id == self.p1.id:
-            self._finish_player_turn("p1")
-        else:
-            self._finish_player_turn("p2")
-
-        self._sync_button_states()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="Double Down", style=discord.ButtonStyle.primary, custom_id="bj_double", row=0)
-    async def double_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.finished or self.turn_user_id is None:
-            await _safe_send_ephemeral(interaction, "This Blackjack hand is over.")
-            return
-        if interaction.user.id != self.turn_user_id:
-            await _safe_send_ephemeral(interaction, f"Wait for <@{self.turn_user_id}>'s turn.")
-            return
-        if not self._can_double_current():
-            await _safe_send_ephemeral(
-                interaction, "Double Down is only allowed on 9, 10, or 11 with your first two cards."
-            )
-            return
-
-        if self.turn_user_id == self.p1.id:
-            self.p1_doubled = True
-            self.p1_hand.append(self._draw())
-            self._finish_player_turn("p1")
-        else:
-            self.p2_doubled = True
-            self.p2_hand.append(self._draw())
-            self._finish_player_turn("p2")
-
-        self._sync_button_states()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-
-# ---------------------------------------------------------------------------
-# 4. Chess (Full Legal Engine via python-chess + Safe Fallback)
-# ---------------------------------------------------------------------------
-
-CHESS_UNICODE = {
-    "K": "♔", "Q": "♕", "R": "♖", "B": "♗", "N": "♘", "P": "♙",
-    "k": "♚", "q": "♛", "r": "♜", "b": "♝", "n": "♞", "p": "♟",
-}
-
-
-class FallbackChessEngine:
-    INITIAL = [
-        ["r", "n", "b", "q", "k", "b", "n", "r"],
-        ["p", "p", "p", "p", "p", "p", "p", "p"],
-        [None] * 8,
-        [None] * 8,
-        [None] * 8,
-        [None] * 8,
-        ["P", "P", "P", "P", "P", "P", "P", "P"],
-        ["R", "N", "B", "Q", "K", "B", "N", "R"],
-    ]
-
-    def __init__(self):
-        self.grid = [r[:] for r in self.INITIAL]
-        self.white_turn = True
-        self.over = False
-        self.outcome_msg = ""
-
-    @staticmethod
-    def _sq(token: str) -> tuple[int, int] | None:
-        token = token.strip().lower()
-        if len(token) != 2 or token[0] not in "abcdefgh" or token[1] not in "12345678":
-            return None
-        return 8 - int(token[1]), "abcdefgh".index(token[0])
-
-    def apply_move(self, text: str) -> tuple[bool, str]:
-        cleaned = text.strip().lower().replace("-", "").replace("+", "").replace("#", "")
-        if len(cleaned) < 4:
-            return False, "Enter a move like `e2e4` or `g1f3`."
-        s1 = self._sq(cleaned[:2])
-        s2 = self._sq(cleaned[2:4])
-        if not s1 or not s2:
-            return False, "Invalid squares. Example: `e2e4`."
-        r1, c1 = s1
-        r2, c2 = s2
-        if (r1, c1) == (r2, c2):
-            return False, "Origin and destination squares must be different."
-        piece = self.grid[r1][c1]
-        if not piece:
-            return False, f"No piece on `{cleaned[:2]}`."
-        if piece.isupper() != self.white_turn:
-            return False, "That piece is not yours to move."
-        target = self.grid[r2][c2]
-        if target and target.isupper() == piece.isupper():
-            return False, "Cannot capture your own piece."
-
-        dr = r2 - r1
-        dc = c2 - c1
-        kind = piece.lower()
-        if kind == "n" and sorted([abs(dr), abs(dc)]) != [1, 2]:
-            return False, "Knights move in an L-shape."
-        elif kind == "b" and abs(dr) != abs(dc):
-            return False, "Bishops move diagonally."
-        elif kind == "r" and dr != 0 and dc != 0:
-            return False, "Rooks move horizontally or vertically."
-        elif kind == "q" and dr != 0 and dc != 0 and abs(dr) != abs(dc):
-            return False, "Queens move orthogonally or diagonally."
-        elif kind == "k" and max(abs(dr), abs(dc)) > 1:
-            return False, "Kings move one square."
-        elif kind == "p":
-            step = -1 if piece.isupper() else 1
-            start = 6 if piece.isupper() else 1
-            if dc == 0 and target is None:
-                if dr == step or (r1 == start and dr == 2 * step and self.grid[r1 + step][c1] is None):
-                    pass
-                else:
-                    return False, "Illegal pawn forward move."
-            elif abs(dc) == 1 and dr == step and target is not None:
-                pass
-            else:
-                return False, "Illegal pawn move."
-
-        if kind in {"b", "r", "q"}:
-            sr = (dr > 0) - (dr < 0)
-            sc = (dc > 0) - (dc < 0)
-            cr, cc = r1 + sr, c1 + sc
-            while (cr, cc) != (r2, c2):
-                if self.grid[cr][cc] is not None:
-                    return False, "Path is blocked by another piece."
-                cr += sr
-                cc += sc
-
-        captured_king = target is not None and target.lower() == "k"
-        self.grid[r2][c2] = piece
-        self.grid[r1][c1] = None
-
-        if kind == "p" and r2 in {0, 7}:
-            promo = cleaned[4:5].lower() if len(cleaned) >= 5 else "q"
-            if promo not in {"q", "r", "b", "n"}:
-                promo = "q"
-            self.grid[r2][c2] = promo.upper() if piece.isupper() else promo
-
-        if captured_king:
-            self.over = True
-            self.outcome_msg = f"{'White' if piece.isupper() else 'Black'} wins!"
-            return True, cleaned[:4]
-
-        self.white_turn = not self.white_turn
-        return True, cleaned[:4]
-
-    def render(self) -> str:
-        out = []
-        for r in range(8):
-            row_icons = [
-                CHESS_UNICODE[self.grid[r][c]]
-                if self.grid[r][c]
-                else ("⬜" if (r + c) % 2 == 0 else "⬛")
-                for c in range(8)
-            ]
-            out.append(f"`{8 - r}` " + "".join(row_icons))
-        out.append("    `a b c d e f g h`")
-        return "\n".join(out)
-
-
-class ChessMoveModal(discord.ui.Modal, title="Submit Chess Move"):
-    move_field = discord.ui.TextInput(
-        label="Move (SAN like Nf3 or UCI like e2e4)",
-        placeholder="e2e4",
-        min_length=2,
-        max_length=10,
-        required=True,
-    )
-
-    def __init__(self, view: "ChessMatchView"):
-        super().__init__()
-        self.chess_view = view
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.chess_view.process_move(interaction, self.move_field.value)
-
-
-class ChessMatchView(BaseMinigameView):
-    def __init__(self, white_player: discord.abc.User, black_player: discord.abc.User):
-        super().__init__(white_player, black_player, "chess", timeout=900)
-        self.white = white_player
-        self.black = black_player
-        self.engine = pychess.Board() if HAS_PYCHESS else FallbackChessEngine()
-        self.status_note = "White to move first."
-        self.finished = False
+        self._attach_postgame_controls(row=(self.cols - 1) // 5 + 1)
+        await interaction.response.edit_message(
+            embed=make_embed(
+                f"{self.disc1} Connect {self.target} — Forfeit",
+                f"🏳️ {loser.mention} forfeited. 🏆 **{winner.mention}** wins!\n{elo_note}\n\n{self.render_grid()}",
+                XM_WARNING,
+            ),
+            view=self,
+        )
 
     @property
     def current_player(self) -> discord.abc.User:
-        is_white = self.engine.turn if HAS_PYCHESS else self.engine.white_turn
-        return self.white if is_white else self.black
+        return self.p1 if self.p1_turn else self.p2
 
-    def _render_board(self) -> str:
-        if HAS_PYCHESS:
-            rows = []
-            for rank in range(7, -1, -1):
-                cells = []
-                for file in range(8):
-                    sq = pychess.square(file, rank)
-                    piece = self.engine.piece_at(sq)
-                    if piece:
-                        cells.append(CHESS_UNICODE[piece.symbol()])
-                    else:
-                        cells.append("⬜" if (rank + file) % 2 == 1 else "⬛")
-                rows.append(f"`{rank + 1}` " + "".join(cells))
-            rows.append("    `a b c d e f g h`")
-            return "\n".join(rows)
-        return self.engine.render()
+    @property
+    def current_disc(self) -> str:
+        return self.disc1 if self.p1_turn else self.disc2
+
+    def check_connect(self, r: int, c: int, disc: str) -> bool:
+        for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
+            count = 1
+            for sign in (1, -1):
+                nr, nc = r + sign * dr, c + sign * dc
+                while 0 <= nr < self.rows and 0 <= nc < self.cols and self.grid[nr][nc] == disc:
+                    count += 1
+                    nr += sign * dr
+                    nc += sign * dc
+            if count >= self.target:
+                return True
+        return False
+
+    def render_grid(self) -> str:
+        lines = []
+        for r_idx, row in enumerate(self.grid):
+            cells = []
+            for c_idx, cell in enumerate(row):
+                if cell is None:
+                    cells.append("⚫")
+                elif self.last_drop == (r_idx, c_idx):
+                    cells.append("💢" if cell == self.disc1 else "⭐")
+                else:
+                    cells.append(cell)
+            lines.append("".join(cells))
+        if self.cols <= 10:
+            lines.append("".join(COL_ICONS[: self.cols]))
+        else:
+            lines.append("".join(COL_ICONS[:10]) + "`11 12 13 14`")
+        return "\n".join(lines)
 
     def build_embed(self) -> discord.Embed:
-        engine_label = "FIDE legal moves (`python-chess`)" if HAS_PYCHESS else "Standard movement fallback"
-        if self.finished:
-            return make_embed(
-                "♟️ Chess — Match Over",
-                f"**White:** {self.white.mention} vs **Black:** {self.black.mention}\n"
-                f"🏁 **{self.status_note}**\n\n{self._render_board()}",
-                XM_SUCCESS,
-                fields=[("Rules Engine", engine_label, True)],
-            )
-        side = "White (♔)" if self.current_player.id == self.white.id else "Black (♚)"
         return make_embed(
-            "♟️ Chess",
-            f"**White:** {self.white.mention} vs **Black:** {self.black.mention}\n"
-            f"**Turn:** {self.current_player.mention} — **{side}**\n"
-            f"*Last action:* {self.status_note}\n\n{self._render_board()}",
+            f"{self.disc1} Connect {self.target} ({self.rows}×{self.cols})",
+            f"**Player 1 ({self.disc1}):** {self.p1.mention} | **Player 2 ({self.disc2}):** {self.p2.mention}\n"
+            f"**Rules:** {self.rules.summary_text()}\n"
+            f"**Turn:** {self.current_player.mention} ({self.current_disc})\n\n"
+            f"{self.render_grid()}",
             XM_PRIMARY,
-            fields=[("Rules Engine", engine_label, True)],
         )
-
-    async def process_move(self, interaction: discord.Interaction, raw_move: str):
-        if self.finished:
-            await _safe_send_ephemeral(interaction, "This chess match is already over.")
-            return
-        if interaction.user.id != self.current_player.id:
-            await _safe_send_ephemeral(interaction, f"It is currently {self.current_player.mention}'s turn.")
-            return
-
-        cleaned = raw_move.strip()
-        if HAS_PYCHESS:
-            chosen = None
-            try:
-                chosen = self.engine.parse_san(cleaned)
-            except Exception:
-                try:
-                    uci_str = cleaned.lower()
-                    cand = pychess.Move.from_uci(uci_str)
-                    if cand in self.engine.legal_moves:
-                        chosen = cand
-                    elif len(uci_str) == 4:
-                        for promo in (pychess.QUEEN, pychess.ROOK, pychess.BISHOP, pychess.KNIGHT):
-                            promo_cand = pychess.Move(cand.from_square, cand.to_square, promotion=promo)
-                            if promo_cand in self.engine.legal_moves:
-                                chosen = promo_cand
-                                break
-                except Exception:
-                    chosen = None
-
-            if chosen is None:
-                await _safe_send_ephemeral(
-                    interaction,
-                    f"Illegal move `{cleaned}`. Enter a legal SAN move (e.g. `Nf3`) or UCI move (e.g. `e2e4`).",
-                )
-                return
-
-            san_str = self.engine.san(chosen)
-            self.engine.push(chosen)
-            self.status_note = f"`{san_str}` by {interaction.user.display_name}"
-
-            if self.engine.is_game_over(claim_draw=True):
-                self.finished = True
-                outcome = self.engine.outcome(claim_draw=True)
-                if outcome and outcome.winner is True:
-                    self.status_note = f"Checkmate! {self.white.mention} (White) wins!"
-                elif outcome and outcome.winner is False:
-                    self.status_note = f"Checkmate! {self.black.mention} (Black) wins!"
-                else:
-                    reason = outcome.termination.name.replace("_", " ").lower() if outcome else "draw"
-                    self.status_note = f"Draw by {reason}."
-        else:
-            ok, info = self.engine.apply_move(cleaned)
-            if not ok:
-                await _safe_send_ephemeral(interaction, info)
-                return
-            self.status_note = f"`{info}` by {interaction.user.display_name}"
-            if self.engine.over:
-                self.finished = True
-                self.status_note = self.engine.outcome_msg
-
-        if self.finished:
-            self._attach_postgame_buttons(row=1)
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="Make Move", style=discord.ButtonStyle.primary, row=0)
-    async def make_move_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.finished:
-            await _safe_send_ephemeral(interaction, "This chess match is already over.")
-            return
-        if interaction.user.id != self.current_player.id:
-            await _safe_send_ephemeral(interaction, f"Wait for {self.current_player.mention} to move.")
-            return
-        await interaction.response.send_modal(ChessMoveModal(self))
-
-    @discord.ui.button(label="Resign", style=discord.ButtonStyle.danger, row=0)
-    async def resign_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.finished:
-            await _safe_send_ephemeral(interaction, "This chess match is already over.")
-            return
-        if interaction.user.id not in {self.white.id, self.black.id}:
-            await _safe_send_ephemeral(interaction, "Only players in this game can resign.")
-            return
-        winner = self.black if interaction.user.id == self.white.id else self.white
-        self.finished = True
-        self.status_note = f"{interaction.user.mention} resigned. {winner.mention} wins!"
-        self._attach_postgame_buttons(row=1)
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
 
 # ---------------------------------------------------------------------------
-# 5. Tic-Tac-Toe (Concrete 3x3 Turn Flow)
+# 2. Tic-Tac-Toe (Modifiable 3x3 to 5x5 Grid, In-a-Row Target, & Mark Theme)
 # ---------------------------------------------------------------------------
 
 class TTTCellButton(discord.ui.Button["TicTacToeView"]):
@@ -1016,24 +1052,34 @@ class TTTCellButton(discord.ui.Button["TicTacToeView"]):
             await _safe_send_ephemeral(interaction, f"It is {view.current_player.mention}'s turn.")
             return
         if view.board[self.r][self.c] is not None:
-            await _safe_send_ephemeral(interaction, "Square already occupied.")
+            await _safe_send_ephemeral(interaction, "That square is already taken.")
             return
 
-        mark = "X" if view.p1_turn else "O"
+        mark = view.mark1 if view.p1_turn else view.mark2
         view.board[self.r][self.c] = mark
         self.label = mark
         self.disabled = True
-        self.style = discord.ButtonStyle.danger if mark == "X" else discord.ButtonStyle.primary
+        self.style = discord.ButtonStyle.danger if view.p1_turn else discord.ButtonStyle.primary
 
-        winner_mark = view.winner()
-        if winner_mark:
+        if view.check_winner(self.r, self.c, mark):
             view.finished = True
-            winner = view.p1 if winner_mark == "X" else view.p2
-            view._attach_postgame_buttons(row=3)
+            winner = view.p1 if view.p1_turn else view.p2
+            loser = view.p2 if view.p1_turn else view.p1
+            elo_note = await record_match_outcome(
+                view.bot, winner=winner, loser=loser, difficulty_mult=view.rules.difficulty_multiplier()
+            )
+            if view.size == 5:
+                for item in list(view.children):
+                    if isinstance(item, discord.ui.Button) and item.row == 4:
+                        view.remove_item(item)
+                view._attach_postgame_controls(row=4)
+            else:
+                view._attach_postgame_controls(row=view.size)
+
             await interaction.response.edit_message(
                 embed=make_embed(
                     "⭕ Tic-Tac-Toe — Winner!",
-                    f"🏆 **{winner.mention} (`{winner_mark}`)** wins!",
+                    f"🏆 **{winner.mention} (`{mark}`)** connected **{view.target}** in a row!\n{elo_note}",
                     XM_SUCCESS,
                 ),
                 view=view,
@@ -1042,9 +1088,15 @@ class TTTCellButton(discord.ui.Button["TicTacToeView"]):
 
         if all(cell is not None for row in view.board for cell in row):
             view.finished = True
-            view._attach_postgame_buttons(row=3)
+            if view.size == 5:
+                for item in list(view.children):
+                    if isinstance(item, discord.ui.Button) and item.row == 4:
+                        view.remove_item(item)
+                view._attach_postgame_controls(row=4)
+            else:
+                view._attach_postgame_controls(row=view.size)
             await interaction.response.edit_message(
-                embed=make_embed("⭕ Tic-Tac-Toe — Draw", "🤝 All 9 squares filled with no winner.", XM_WARNING),
+                embed=make_embed("⭕ Tic-Tac-Toe — Draw", "🤝 Board full with no winner.", XM_WARNING),
                 view=view,
             )
             return
@@ -1054,161 +1106,30 @@ class TTTCellButton(discord.ui.Button["TicTacToeView"]):
 
 
 class TicTacToeView(BaseMinigameView):
-    def __init__(self, p1: discord.abc.User, p2: discord.abc.User):
-        super().__init__(p1, p2, "tictactoe", timeout=300)
+    def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User, rules: GameRules):
+        super().__init__(bot, p1, p2, rules, timeout=360)
         self.p2: discord.abc.User = p2
-        self.board: list[list[str | None]] = [[None for _ in range(3)] for _ in range(3)]
+        self.size = rules.ttt_size
+        self.target = rules.ttt_target
+        self.mark1, self.mark2, _ = TTT_THEMES.get(rules.ttt_theme, TTT_THEMES["classic"])
+        self.board: list[list[str | None]] = [[None for _ in range(self.size)] for _ in range(self.size)]
         self.p1_turn = True
         self.finished = False
 
-        for r in range(3):
-            for c in range(3):
+        for r in range(self.size):
+            for c in range(self.size):
                 self.add_item(TTTCellButton(r, c))
 
     @property
     def current_player(self) -> discord.abc.User:
         return self.p1 if self.p1_turn else self.p2
 
-    def winner(self) -> str | None:
-        lines = []
-        for i in range(3):
-            lines.append(self.board[i])
-            lines.append([self.board[0][i], self.board[1][i], self.board[2][i]])
-        lines.append([self.board[0][0], self.board[1][1], self.board[2][2]])
-        lines.append([self.board[0][2], self.board[1][1], self.board[2][0]])
-        for line in lines:
-            if line[0] and line[0] == line[1] == line[2]:
-                return line[0]
-        return None
-
-    def build_embed(self) -> discord.Embed:
-        mark = "X" if self.p1_turn else "O"
-        return make_embed(
-            "⭕ Tic-Tac-Toe",
-            f"**Player 1 (`X`):** {self.p1.mention}\n"
-            f"**Player 2 (`O`):** {self.p2.mention}\n\n"
-            f"**Turn:** {self.current_player.mention} (`{mark}`)",
-            XM_PRIMARY,
-        )
-
-
-# ---------------------------------------------------------------------------
-# 6. Connect 4 (6x7), Connect 6 (9x10 Large), & Connect 8 (11x14 MEGA)
-# ---------------------------------------------------------------------------
-
-CONNECT_CONFIGS: dict[str, tuple[int, int, int, str]] = {
-    "connect4": (6, 7, 4, "Connect 4"),
-    "connect6": (9, 10, 6, "Connect 6 (Large Board)"),
-    "connect8": (11, 14, 8, "Connect 8 (MEGA Board)"),
-}
-
-COL_HEADER_ICONS = [
-    "1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣",
-    "8️⃣", "9️⃣", "🔟", "🇦", "🇧", "🇨", "🇩",
-]
-
-
-class ConnectNColumnButton(discord.ui.Button["ConnectNView"]):
-    def __init__(self, col: int):
-        # Max 5 buttons per row so up to 14 columns fit cleanly across rows 0, 1, and 2
-        super().__init__(
-            label=str(col + 1),
-            style=discord.ButtonStyle.secondary,
-            row=col // 5,
-        )
-        self.col = col
-
-    async def callback(self, interaction: discord.Interaction):
-        view = self.view
-        assert view is not None
-        if view.finished:
-            await _safe_send_ephemeral(interaction, f"This {view.title_label} match is already finished.")
-            return
-        if interaction.user.id != view.current_player.id:
-            await _safe_send_ephemeral(interaction, f"It is {view.current_player.mention}'s turn.")
-            return
-
-        landed_row = None
-        for r in range(view.rows - 1, -1, -1):
-            if view.grid[r][self.col] is None:
-                view.grid[r][self.col] = view.current_disc
-                landed_row = r
-                break
-
-        if landed_row is None:
-            await _safe_send_ephemeral(interaction, f"Column {self.col + 1} is full. Choose another column.")
-            return
-
-        view.last_drop = (landed_row, self.col)
-
-        # Disable this column button immediately if top slot is now full
-        if view.grid[0][self.col] is not None:
-            self.disabled = True
-
-        if view.check_connect(landed_row, self.col, view.current_disc):
-            view.finished = True
-            view._attach_postgame_buttons(row=(view.cols - 1) // 5 + 1)
-            await interaction.response.edit_message(
-                embed=make_embed(
-                    f"🔴 {view.title_label} — Winner!",
-                    f"🏆 {view.current_player.mention} ({view.current_disc}) connected **{view.target}** in a row!\n\n"
-                    f"{view.render_grid()}",
-                    XM_SUCCESS,
-                ),
-                view=view,
-            )
-            return
-
-        if all(view.grid[0][c] is not None for c in range(view.cols)):
-            view.finished = True
-            view._attach_postgame_buttons(row=(view.cols - 1) // 5 + 1)
-            await interaction.response.edit_message(
-                embed=make_embed(
-                    f"🔴 {view.title_label} — Draw",
-                    f"🤝 Board is completely full!\n\n{view.render_grid()}",
-                    XM_WARNING,
-                ),
-                view=view,
-            )
-            return
-
-        view.p1_turn = not view.p1_turn
-        await interaction.response.edit_message(embed=view.build_embed(), view=view)
-
-
-class ConnectNView(BaseMinigameView):
-    def __init__(self, p1: discord.abc.User, p2: discord.abc.User, game_key: str = "connect4"):
-        rows, cols, target, title_label = CONNECT_CONFIGS[game_key]
-        # Longer timeout for Connect 6 and MEGA Connect 8
-        timeout = 420 if target == 4 else (900 if target == 6 else 1800)
-        super().__init__(p1, p2, game_key, timeout=timeout)
-        self.p2: discord.abc.User = p2
-        self.rows = rows
-        self.cols = cols
-        self.target = target
-        self.title_label = title_label
-        self.grid: list[list[str | None]] = [[None for _ in range(cols)] for _ in range(rows)]
-        self.p1_turn = True
-        self.finished = False
-        self.last_drop: tuple[int, int] | None = None
-
-        for c in range(cols):
-            self.add_item(ConnectNColumnButton(c))
-
-    @property
-    def current_player(self) -> discord.abc.User:
-        return self.p1 if self.p1_turn else self.p2
-
-    @property
-    def current_disc(self) -> str:
-        return "🔴" if self.p1_turn else "🟡"
-
-    def check_connect(self, r: int, c: int, disc: str) -> bool:
+    def check_winner(self, r: int, c: int, mark: str) -> bool:
         for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
             count = 1
             for sign in (1, -1):
                 nr, nc = r + sign * dr, c + sign * dc
-                while 0 <= nr < self.rows and 0 <= nc < self.cols and self.grid[nr][nc] == disc:
+                while 0 <= nr < self.size and 0 <= nc < self.size and self.board[nr][nc] == mark:
                     count += 1
                     nr += sign * dr
                     nc += sign * dc
@@ -1216,498 +1137,311 @@ class ConnectNView(BaseMinigameView):
                 return True
         return False
 
-    def render_grid(self) -> str:
-        lines = []
-        for r_idx, row in enumerate(self.grid):
-            row_chars = []
-            for c_idx, cell in enumerate(row):
-                if cell is None:
-                    row_chars.append("⚫")
-                elif self.last_drop == (r_idx, c_idx):
-                    row_chars.append("💢" if cell == "🔴" else "⭐")
-                else:
-                    row_chars.append(cell)
-            lines.append("".join(row_chars))
-
-        if self.cols <= 10:
-            lines.append("".join(COL_HEADER_ICONS[: self.cols]))
-        else:
-            lines.append("".join(COL_HEADER_ICONS[:10]) + "`11 12 13 14`")
-        return "\n".join(lines)
-
     def build_embed(self) -> discord.Embed:
-        last_note = (
-            f" • Last drop: **Col {self.last_drop[1] + 1}**"
-            if self.last_drop is not None
-            else ""
-        )
+        mark = self.mark1 if self.p1_turn else self.mark2
         return make_embed(
-            f"🔴 {self.title_label}",
-            f"**Player 1 (🔴):** {self.p1.mention}\n"
-            f"**Player 2 (🟡):** {self.p2.mention}\n"
-            f"**Goal:** Connect **{self.target}** in a row ({self.rows}×{self.cols} grid)\n"
-            f"**Turn:** {self.current_player.mention} ({self.current_disc}){last_note}\n\n"
-            f"{self.render_grid()}",
+            f"⭕ Tic-Tac-Toe ({self.size}×{self.size})",
+            f"**Player 1 (`{self.mark1}`):** {self.p1.mention}\n"
+            f"**Player 2 (`{self.mark2}`):** {self.p2.mention}\n"
+            f"**Rules:** {self.rules.summary_text()}\n"
+            f"**Turn:** {self.current_player.mention} (`{mark}`)",
             XM_PRIMARY,
         )
 
 
 # ---------------------------------------------------------------------------
-# 7. Battleship (6x6 Fleet Setup + Secret Ship Positioning + Artillery Fire)
+# 3. Blackjack (Modifiable Target Score, Dealer Stand Limit, Deck Count)
 # ---------------------------------------------------------------------------
 
-BS_SIZE = 6
-BS_SHIPS = [("Destroyer", 3), ("Patrol Boat", 2), ("Submarine", 2)]  # 7 total ship cells
+SUITS = ["♠", "♥", "♦", "♣"]
+RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A"]
 
 
-def _generate_random_fleet() -> set[tuple[int, int]]:
-    occupied: set[tuple[int, int]] = set()
-    for _, length in BS_SHIPS:
-        placed = False
-        while not placed:
-            horiz = random.choice([True, False])
-            r = random.randint(0, BS_SIZE - (1 if horiz else length))
-            c = random.randint(0, BS_SIZE - (length if horiz else 1))
-            cells = {(r, c + i) if horiz else (r + i, c) for i in range(length)}
-            if not (cells & occupied):
-                occupied |= cells
-                placed = True
-    return occupied
+def _new_shoe(decks: int = 6) -> list[str]:
+    shoe = [f"{r}{s}" for _ in range(decks) for s in SUITS for r in RANKS]
+    random.shuffle(shoe)
+    return shoe
 
 
-def _parse_fleet_coords(raw: str) -> tuple[set[tuple[int, int]] | None, str | None]:
-    tokens = [t.strip().upper() for t in raw.replace(",", " ").split() if t.strip()]
-    if len(tokens) != 7:
-        return None, "Provide exactly **7** coordinates (e.g. `A1 A2 A3 C4 D4 F1 F2`)."
-    coords: set[tuple[int, int]] = set()
-    for tok in tokens:
-        if len(tok) != 2 or tok[0] not in "ABCDEF" or tok[1] not in "123456":
-            return None, f"Invalid coordinate `{tok}`. Use rows `A-F` and columns `1-6` (e.g. `B3`)."
-        coords.add(("ABCDEF".index(tok[0]), int(tok[1]) - 1))
-    if len(coords) != 7:
-        return None, "All 7 coordinates must be unique squares."
-    return coords, None
-
-
-class BattleshipCustomModal(discord.ui.Modal, title="Place 7 Fleet Coordinates (A1–F6)"):
-    coords_input = discord.ui.TextInput(
-        label="7 Coordinates (space or comma separated)",
-        placeholder="A1 A2 A3 C4 D4 F1 F2",
-        min_length=14,
-        max_length=40,
-        required=True,
-    )
-
-    def __init__(self, game: "BattleshipView", is_p1: bool):
-        super().__init__()
-        self.game = game
-        self.is_p1 = is_p1
-
-    async def on_submit(self, interaction: discord.Interaction):
-        fleet, err = _parse_fleet_coords(self.coords_input.value)
-        if err or fleet is None:
-            await _safe_send_ephemeral(interaction, err or "Invalid coordinates.")
-            return
-        await self.game.set_player_fleet(interaction, self.is_p1, fleet)
-
-
-class BattleshipSetupControls(discord.ui.View):
-    def __init__(self, game: "BattleshipView", is_p1: bool):
-        super().__init__(timeout=180)
-        self.game = game
-        self.is_p1 = is_p1
-
-    @discord.ui.button(label="Auto-Place Fleet", emoji="🎲", style=discord.ButtonStyle.success)
-    async def auto_place(self, interaction: discord.Interaction, button: discord.ui.Button):
-        fleet = _generate_random_fleet()
-        await self.game.set_player_fleet(interaction, self.is_p1, fleet)
-        self.stop()
-
-    @discord.ui.button(label="Custom Coordinates", emoji="✏️", style=discord.ButtonStyle.primary)
-    async def custom_place(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(BattleshipCustomModal(self.game, self.is_p1))
-
-
-class BattleshipFireModal(discord.ui.Modal, title="Fire Artillery Strike (A1–F6)"):
-    target_input = discord.ui.TextInput(
-        label="Target Square (Row A–F + Col 1–6)",
-        placeholder="C4",
-        min_length=2,
-        max_length=3,
-        required=True,
-    )
-
-    def __init__(self, game: "BattleshipView"):
-        super().__init__()
-        self.game = game
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.game.process_shot(interaction, self.target_input.value)
-
-
-class BattleshipView(BaseMinigameView):
-    def __init__(self, p1: discord.abc.User, p2: discord.abc.User):
-        super().__init__(p1, p2, "battleship", timeout=900)
-        self.p2: discord.abc.User = p2
-        self.p1_ships: set[tuple[int, int]] | None = None
-        self.p2_ships: set[tuple[int, int]] | None = None
-        self.p1_shots: set[tuple[int, int]] = set()
-        self.p2_shots: set[tuple[int, int]] = set()
-        self.p1_turn = True
-        self.finished = False
-        self.last_event = "Both players must deploy their 7-tile fleets first!"
-
-    @property
-    def setup_complete(self) -> bool:
-        return self.p1_ships is not None and self.p2_ships is not None
-
-    @property
-    def current_player(self) -> discord.abc.User:
-        return self.p1 if self.p1_turn else self.p2
-
-    def _render_radar(self, target_ships: set[tuple[int, int]] | None, shots_taken: set[tuple[int, int]], reveal: bool = False) -> str:
-        ships = target_ships or set()
-        lines = ["⬛1️⃣2️⃣3️⃣4️⃣5️⃣6️⃣"]
-        row_labels = ["🇦", "🇧", "🇨", "🇩", "🇪", "🇫"]
-        for r in range(BS_SIZE):
-            cells = []
-            for c in range(BS_SIZE):
-                pos = (r, c)
-                if pos in shots_taken and pos in ships:
-                    cells.append("💥")
-                elif pos in shots_taken:
-                    cells.append("⬜")
-                elif reveal and pos in ships:
-                    cells.append("🚢")
-                else:
-                    cells.append("🌊")
-            lines.append(row_labels[r] + "".join(cells))
-        return "\n".join(lines)
-
-    def _format_fleet_preview(self, fleet: set[tuple[int, int]]) -> str:
-        coords = sorted(f"{'ABCDEF'[r]}{c + 1}" for r, c in fleet)
-        return ", ".join(f"`{x}`" for x in coords)
-
-    async def set_player_fleet(self, interaction: discord.Interaction, is_p1: bool, fleet: set[tuple[int, int]]):
-        expected_id = self.p1.id if is_p1 else self.p2.id
-        if interaction.user.id != expected_id:
-            await _safe_send_ephemeral(interaction, "This setup prompt belongs to the other player.")
-            return
-
-        if is_p1:
-            self.p1_ships = fleet
+def _score_hand(hand: list[str], target_limit: int = 21) -> tuple[int, bool]:
+    total = 0
+    aces = 0
+    for card in hand:
+        rank = card[:-1]
+        if rank in {"J", "Q", "K"}:
+            total += 10
+        elif rank == "A":
+            total += 11
+            aces += 1
         else:
-            self.p2_ships = fleet
-
-        await _safe_send_ephemeral(
-            interaction,
-            f"✅ Fleet deployed at: {self._format_fleet_preview(fleet)}",
-        )
-
-        if self.setup_complete:
-            self.last_event = f"All fleets ready! {self.p1.mention} fires first."
-            self.clear_items()
-            fire_btn = discord.ui.Button(label="Fire Shot", emoji="🎯", style=discord.ButtonStyle.danger, row=0)
-            fire_btn.callback = self._on_fire_click
-            self.add_item(fire_btn)
-
-            radar_btn = discord.ui.Button(label="View My Fleet", emoji="🚢", style=discord.ButtonStyle.secondary, row=0)
-            radar_btn.callback = self._on_view_own_fleet
-            self.add_item(radar_btn)
-
-        if self.message is not None:
-            try:
-                await self.message.edit(embed=self.build_embed(), view=self)
-            except discord.HTTPException:
-                pass
-
-    def build_embed(self) -> discord.Embed:
-        if not self.setup_complete:
-            p1_status = "✅ Ready" if self.p1_ships is not None else "⏳ Deploying..."
-            p2_status = "✅ Ready" if self.p2_ships is not None else "⏳ Deploying..."
-            return make_embed(
-                "🚢 Battleship — Fleet Deployment",
-                f"**Player 1:** {self.p1.mention} ({p1_status})\n"
-                f"**Player 2:** {self.p2.mention} ({p2_status})\n\n"
-                f"Click **Deploy Fleet** below to secretly position your 7 ship tiles (`A1–F6`).",
-                XM_PRIMARY,
-            )
-
-        assert self.p1_ships is not None and self.p2_ships is not None
-        p1_hits = len(self.p1_shots & self.p2_ships)
-        p2_hits = len(self.p2_shots & self.p1_ships)
-
-        desc = (
-            f"**{self.p1.display_name}:** `{p1_hits}/7` enemy tiles sunk\n"
-            f"**{self.p2.display_name}:** `{p2_hits}/7` enemy tiles sunk\n"
-            f"*{self.last_event}*\n\n"
-            f"**{self.p1.display_name}'s Radar (Shots at {self.p2.display_name}):**\n"
-            f"{self._render_radar(self.p2_ships, self.p1_shots, reveal=self.finished)}\n\n"
-            f"**{self.p2.display_name}'s Radar (Shots at {self.p1.display_name}):**\n"
-            f"{self._render_radar(self.p1_ships, self.p2_shots, reveal=self.finished)}"
-        )
-        if self.finished:
-            return make_embed("🚢 Battleship — Victory!", desc, XM_SUCCESS)
-        return make_embed(
-            f"🚢 Battleship — {self.current_player.display_name}'s Turn",
-            f"**Active Turn:** {self.current_player.mention}\n{desc}",
-            XM_PRIMARY,
-        )
-
-    @discord.ui.button(label="Deploy Fleet", emoji="⚓", style=discord.ButtonStyle.primary, row=0)
-    async def deploy_fleet_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid = interaction.user.id
-        if uid not in {self.p1.id, self.p2.id}:
-            await _safe_send_ephemeral(interaction, "Only players in this match can deploy fleets.")
-            return
-        is_p1 = uid == self.p1.id
-        await interaction.response.send_message(
-            "Choose how to place your 7 ship tiles on the `6×6` grid (`A1–F6`):",
-            view=BattleshipSetupControls(self, is_p1=is_p1),
-            ephemeral=True,
-        )
-
-    async def _on_view_own_fleet(self, interaction: discord.Interaction):
-        uid = interaction.user.id
-        if uid == self.p1.id and self.p1_ships is not None:
-            grid = self._render_radar(self.p1_ships, self.p2_shots, reveal=True)
-            await _safe_send_ephemeral(interaction, f"**Your Fleet & Incoming Fire:**\n{grid}")
-        elif uid == self.p2.id and self.p2_ships is not None:
-            grid = self._render_radar(self.p2_ships, self.p1_shots, reveal=True)
-            await _safe_send_ephemeral(interaction, f"**Your Fleet & Incoming Fire:**\n{grid}")
-        else:
-            await _safe_send_ephemeral(interaction, "You do not have a fleet in this game.")
-
-    async def _on_fire_click(self, interaction: discord.Interaction):
-        if self.finished:
-            await _safe_send_ephemeral(interaction, "This Battleship match is over.")
-            return
-        if interaction.user.id != self.current_player.id:
-            await _safe_send_ephemeral(interaction, f"Wait for {self.current_player.mention}'s turn to fire.")
-            return
-        await interaction.response.send_modal(BattleshipFireModal(self))
-
-    async def process_shot(self, interaction: discord.Interaction, raw_coord: str):
-        if self.finished:
-            await _safe_send_ephemeral(interaction, "This Battleship match is over.")
-            return
-        if interaction.user.id != self.current_player.id:
-            await _safe_send_ephemeral(interaction, f"It is {self.current_player.mention}'s turn.")
-            return
-
-        tok = raw_coord.strip().upper()
-        if len(tok) != 2 or tok[0] not in "ABCDEF" or tok[1] not in "123456":
-            await _safe_send_ephemeral(interaction, f"Invalid coordinate `{raw_coord}`. Enter `A1` through `F6`.")
-            return
-
-        pos = ("ABCDEF".index(tok[0]), int(tok[1]) - 1)
-        assert self.p1_ships is not None and self.p2_ships is not None
-
-        if self.p1_turn:
-            if pos in self.p1_shots:
-                await _safe_send_ephemeral(interaction, f"You already fired at `{tok}`.")
-                return
-            self.p1_shots.add(pos)
-            is_hit = pos in self.p2_ships
-            hits_total = len(self.p1_shots & self.p2_ships)
-            self.last_event = f"🎯 {self.p1.mention} fired at **`{tok}`** — **{'DIRECT HIT! 💥' if is_hit else 'Splash (Miss) 🌊'}**"
-            if hits_total >= 7:
-                self.finished = True
-                self.last_event = f"🏆 **{self.p1.mention} sank all enemy ships!**"
-        else:
-            if pos in self.p2_shots:
-                await _safe_send_ephemeral(interaction, f"You already fired at `{tok}`.")
-                return
-            self.p2_shots.add(pos)
-            is_hit = pos in self.p1_ships
-            hits_total = len(self.p2_shots & self.p1_ships)
-            self.last_event = f"🎯 {self.p2.mention} fired at **`{tok}`** — **{'DIRECT HIT! 💥' if is_hit else 'Splash (Miss) 🌊'}**"
-            if hits_total >= 7:
-                self.finished = True
-                self.last_event = f"🏆 **{self.p2.mention} sank all enemy ships!**"
-
-        if self.finished:
-            self._attach_postgame_buttons(row=1)
-        else:
-            self.p1_turn = not self.p1_turn
-
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+            total += int(rank)
+    while total > target_limit and aces > 0:
+        total -= 10
+        aces -= 1
+    is_soft = aces > 0 and total <= target_limit
+    return total, is_soft
 
 
-# ---------------------------------------------------------------------------
-# 8. High-Low Dice Duel (2d6 with 1 Optional Reroll)
-# ---------------------------------------------------------------------------
+class BlackjackView(BaseMinigameView):
+    def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
+        super().__init__(bot, p1, p2, rules, timeout=300)
+        self.target = rules.bj_target
+        self.dealer_stand = rules.bj_dealer_stand
+        self.shoe = _new_shoe(rules.bj_decks)
 
-DICE_FACES = {1: "⚀", 2: "⚁", 3: "⚂", 4: "⚃", 5: "⚄", 6: "⚅"}
+        self.p1_hand = [self._draw(), self._draw()]
+        self.p1_done = False
+        self.p1_doubled = False
 
+        self.p2_hand = [self._draw(), self._draw()] if p2 else []
+        self.p2_done = False if p2 else True
+        self.p2_doubled = False
 
-class HighLowDiceView(BaseMinigameView):
-    def __init__(self, p1: discord.abc.User, p2: discord.abc.User | None):
-        super().__init__(p1, p2, "dice", timeout=240)
-        self.p1_dice = [random.randint(1, 6), random.randint(1, 6)]
-        self.p1_rerolled = False
-        self.p1_locked = False
-
-        self.p2_dice = [random.randint(1, 6), random.randint(1, 6)] if p2 else []
-        self.p2_rerolled = False
-        self.p2_locked = False if p2 else True
-
-        self.house_dice = [random.randint(1, 6), random.randint(1, 6)] if not p2 else []
+        self.dealer_hand = [self._draw(), self._draw()] if not p2 else []
+        self.turn_user_id: int | None = p1.id
         self.finished = False
         self.summary = ""
+        self.winner_user: discord.abc.User | None = None
+        self.loser_user: discord.abc.User | None = None
+        self.solo_won: bool | None = None
 
-    def _fmt_dice(self, dice: list[int], hide: bool = False) -> str:
-        if hide:
-            return "`[?]` `[?]` *(Hidden until locked)*"
-        faces = " ".join(f"{DICE_FACES[d]} `{d}`" for d in dice)
-        return f"{faces} — **Total: `{sum(dice)}`**"
+        if _score_hand(self.p1_hand, self.target)[0] >= self.target:
+            self._finish_player_turn("p1")
+        self._sync_button_states()
 
-    def _resolve_if_ready(self):
+    def _draw(self) -> str:
+        if not self.shoe:
+            self.shoe = _new_shoe(self.rules.bj_decks)
+        return self.shoe.pop()
+
+    def _fmt(self, hand: list[str], hide_hole: bool = False, doubled: bool = False) -> str:
+        if hide_hole and len(hand) >= 2:
+            return f"`{hand[0]}` `[??]`"
+        total, soft = _score_hand(hand, self.target)
+        suffix = f" ({total}{' soft' if soft else ''})"
+        if total > self.target:
+            suffix += " **BUST**"
+        elif len(hand) == 2 and total == self.target:
+            suffix += f" **NATURAL {self.target}**"
+        if doubled:
+            suffix += " [2x]"
+        return " ".join(f"`{c}`" for c in hand) + suffix
+
+    def _resolve_match(self):
         if self.p2 is None:
-            if not self.p1_locked:
-                return
-            s1 = sum(self.p1_dice)
-            sh = sum(self.house_dice)
-            if s1 > sh:
-                self.summary = f"🏆 **{self.p1.mention} wins!** (`{s1}` vs House `{sh}`)"
-            elif sh > s1:
-                self.summary = f"🎲 House wins (`{sh}` vs `{s1}`)."
+            while _score_hand(self.dealer_hand, self.target)[0] < self.dealer_stand:
+                self.dealer_hand.append(self._draw())
+            t1, _ = _score_hand(self.p1_hand, self.target)
+            td, _ = _score_hand(self.dealer_hand, self.target)
+            if t1 > self.target:
+                self.summary = f"💥 {self.p1.mention} busted with `{t1}` (limit `{self.target}`). Dealer wins with `{td}`."
+                self.solo_won = False
+            elif td > self.target or t1 > td:
+                self.summary = f"🏆 **{self.p1.mention} wins!** (`{t1}` vs Dealer `{td}`)"
+                self.solo_won = True
+            elif td > t1:
+                self.summary = f"Dealer wins (`{td}` vs `{t1}`)."
+                self.solo_won = False
             else:
-                self.summary = f"🤝 **Tie!** Both rolled `{s1}`."
-            self.finished = True
-            self._attach_postgame_buttons(row=1)
+                self.summary = f"🤝 **Push (Tie)** at `{t1}`."
+                self.solo_won = None
         else:
-            if not (self.p1_locked and self.p2_locked):
-                return
-            s1 = sum(self.p1_dice)
-            s2 = sum(self.p2_dice)
-            if s1 > s2:
-                self.summary = f"🏆 **{self.p1.mention} wins!** (`{s1}` vs `{s2}`)"
-            elif s2 > s1:
-                self.summary = f"🏆 **{self.p2.mention} wins!** (`{s2}` vs `{s1}`)"
+            t1, _ = _score_hand(self.p1_hand, self.target)
+            t2, _ = _score_hand(self.p2_hand, self.target)
+            if t1 > self.target and t2 > self.target:
+                self.summary = f"💥 Both players busted (`{t1}` & `{t2}`). No winner."
+            elif t1 > self.target:
+                self.summary = f"🏆 **{self.p2.mention} wins!** {self.p1.mention} busted (`{t1}` vs `{t2}`)."
+                self.winner_user, self.loser_user = self.p2, self.p1
+            elif t2 > self.target:
+                self.summary = f"🏆 **{self.p1.mention} wins!** {self.p2.mention} busted (`{t2}` vs `{t1}`)."
+                self.winner_user, self.loser_user = self.p1, self.p2
+            elif t1 > t2:
+                self.summary = f"🏆 **{self.p1.mention} wins!** (`{t1}` vs `{t2}`)"
+                self.winner_user, self.loser_user = self.p1, self.p2
+            elif t2 > t1:
+                self.summary = f"🏆 **{self.p2.mention} wins!** (`{t2}` vs `{t1}`)"
+                self.winner_user, self.loser_user = self.p2, self.p1
             else:
-                self.summary = f"🤝 **Draw!** Both rolled `{s1}`."
-            self.finished = True
-            self._attach_postgame_buttons(row=1)
+                self.summary = f"🤝 **Tie game!** Both finished with `{t1}`."
 
-    def build_embed(self) -> discord.Embed:
+        self.turn_user_id = None
+        self.finished = True
+        self._attach_postgame_controls(row=1)
+
+    async def _finalize_and_edit(self, interaction: discord.Interaction):
+        elo_note = ""
+        if self.finished:
+            if self.p2 is not None and self.winner_user and self.loser_user:
+                elo_note = "\n" + await record_match_outcome(
+                    self.bot,
+                    winner=self.winner_user,
+                    loser=self.loser_user,
+                    difficulty_mult=self.rules.difficulty_multiplier(),
+                )
+            elif self.p2 is None and self.solo_won is not None:
+                elo_note = "\n" + await record_match_outcome(
+                    self.bot,
+                    winner=None,
+                    loser=None,
+                    difficulty_mult=self.rules.difficulty_multiplier(),
+                    solo_player=self.p1,
+                    solo_won=self.solo_won,
+                )
+        await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
+
+    def _finish_player_turn(self, which: Literal["p1", "p2"]):
+        if which == "p1":
+            self.p1_done = True
+            if self.p2 is not None:
+                if _score_hand(self.p2_hand, self.target)[0] >= self.target:
+                    self.p2_done = True
+                    self._resolve_match()
+                else:
+                    self.turn_user_id = self.p2.id
+            else:
+                self._resolve_match()
+        else:
+            self.p2_done = True
+            self._resolve_match()
+
+    def _can_double_current(self) -> bool:
+        if self.finished or self.turn_user_id is None:
+            return False
+        if self.turn_user_id == self.p1.id and len(self.p1_hand) == 2 and not self.p1_doubled:
+            return _score_hand(self.p1_hand, self.target)[0] in {9, 10, 11}
+        if self.p2 and self.turn_user_id == self.p2.id and len(self.p2_hand) == 2 and not self.p2_doubled:
+            return _score_hand(self.p2_hand, self.target)[0] in {9, 10, 11}
+        return False
+
+    def _sync_button_states(self):
+        can_dbl = self._can_double_current()
+        for child in self.children:
+            if isinstance(child, discord.ui.Button) and child.custom_id not in {"mg_rematch", "mg_menu"}:
+                if self.finished:
+                    child.disabled = True
+                elif child.custom_id == "bj_double":
+                    child.disabled = not can_dbl
+                else:
+                    child.disabled = False
+
+    def build_embed(self, extra_note: str = "") -> discord.Embed:
         if self.p2 is None:
-            desc = (
-                f"**{self.p1.display_name}:** {self._fmt_dice(self.p1_dice)}\n"
-                f"**House:** {self._fmt_dice(self.house_dice, hide=not self.finished)}\n\n"
-                f"{self.summary if self.finished else '*Keep your roll or use your 1 reroll to beat the House!*'}"
+            body = (
+                f"**{self.p1.display_name}:** {self._fmt(self.p1_hand, doubled=self.p1_doubled)}\n"
+                f"**Dealer:** {self._fmt(self.dealer_hand, hide_hole=not self.finished)}"
             )
-            return make_embed("🎲 High-Low Dice (2d6)", desc, XM_SUCCESS if self.finished else XM_PRIMARY)
+        else:
+            p1_tag = " *(Turn)*" if not self.p1_done and self.turn_user_id == self.p1.id else " *(Done)*"
+            p2_tag = (
+                " *(Turn)*"
+                if not self.p2_done and self.turn_user_id == self.p2.id
+                else (" *(Waiting)*" if not self.p1_done else " *(Done)*")
+            )
+            body = (
+                f"**{self.p1.display_name}{p1_tag}:** {self._fmt(self.p1_hand, doubled=self.p1_doubled)}\n"
+                f"**{self.p2.display_name}{p2_tag}:** {self._fmt(self.p2_hand, doubled=self.p2_doubled)}"
+            )
 
-        p1_state = "✅ Locked" if self.p1_locked else ("🎲 Rerolled" if self.p1_rerolled else "⏳ Deciding")
-        p2_state = "✅ Locked" if self.p2_locked else ("🎲 Rerolled" if self.p2_rerolled else "⏳ Deciding")
-        desc = (
-            f"**{self.p1.display_name}** ({p1_state}): {self._fmt_dice(self.p1_dice, hide=not self.finished)}\n"
-            f"**{self.p2.display_name}** ({p2_state}): {self._fmt_dice(self.p2_dice, hide=not self.finished)}\n\n"
-            f"{self.summary if self.finished else '*Click Check My Dice to peek privately, then Reroll Once or Lock In!*'}"
+        if self.finished:
+            return make_embed(
+                f"🃏 Blackjack (Target {self.target}) — Final",
+                f"**Rules:** {self.rules.summary_text()}\n\n{body}\n\n{self.summary}{extra_note}",
+                XM_SUCCESS,
+            )
+        return make_embed(
+            f"🃏 Blackjack (Target {self.target})",
+            f"**Rules:** {self.rules.summary_text()}\n\n{body}\n\n**Active Turn:** <@{self.turn_user_id}>",
+            XM_PRIMARY,
         )
-        return make_embed("🎲 High-Low Dice Duel (2d6)", desc, XM_SUCCESS if self.finished else XM_PRIMARY)
 
-    @discord.ui.button(label="Check My Dice", emoji="👀", style=discord.ButtonStyle.secondary, row=0)
-    async def peek_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid = interaction.user.id
-        if uid == self.p1.id:
-            await _safe_send_ephemeral(interaction, f"Your current roll: {self._fmt_dice(self.p1_dice)}")
-        elif self.p2 and uid == self.p2.id:
-            await _safe_send_ephemeral(interaction, f"Your current roll: {self._fmt_dice(self.p2_dice)}")
+    @discord.ui.button(label="Hit", style=discord.ButtonStyle.success, custom_id="bj_hit", row=0)
+    async def hit_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished or self.turn_user_id is None:
+            await _safe_send_ephemeral(interaction, "This hand is over.")
+            return
+        if interaction.user.id != self.turn_user_id:
+            await _safe_send_ephemeral(interaction, f"Wait for <@{self.turn_user_id}>'s turn.")
+            return
+
+        if self.turn_user_id == self.p1.id:
+            self.p1_hand.append(self._draw())
+            if _score_hand(self.p1_hand, self.target)[0] >= self.target:
+                self._finish_player_turn("p1")
         else:
-            await _safe_send_ephemeral(interaction, "You are not a player in this dice game.")
+            self.p2_hand.append(self._draw())
+            if _score_hand(self.p2_hand, self.target)[0] >= self.target:
+                self._finish_player_turn("p2")
 
-    @discord.ui.button(label="Reroll Once", emoji="🎲", style=discord.ButtonStyle.primary, row=0)
-    async def reroll_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.finished:
-            await _safe_send_ephemeral(interaction, "This dice game is already over.")
+        self._sync_button_states()
+        await self._finalize_and_edit(interaction)
+
+    @discord.ui.button(label="Stand", style=discord.ButtonStyle.secondary, custom_id="bj_stand", row=0)
+    async def stand_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished or self.turn_user_id is None:
+            await _safe_send_ephemeral(interaction, "This hand is over.")
             return
-        uid = interaction.user.id
-        if uid == self.p1.id:
-            if self.p1_locked:
-                await _safe_send_ephemeral(interaction, "You already locked in your roll.")
-                return
-            if self.p1_rerolled:
-                await _safe_send_ephemeral(interaction, "You already used your 1 reroll! Click **Lock In**.")
-                return
-            self.p1_dice = [random.randint(1, 6), random.randint(1, 6)]
-            self.p1_rerolled = True
-            self.p1_locked = True
-            await _safe_send_ephemeral(interaction, f"Rerolled & locked: {self._fmt_dice(self.p1_dice)}")
-        elif self.p2 and uid == self.p2.id:
-            if self.p2_locked:
-                await _safe_send_ephemeral(interaction, "You already locked in your roll.")
-                return
-            if self.p2_rerolled:
-                await _safe_send_ephemeral(interaction, "You already used your 1 reroll! Click **Lock In**.")
-                return
-            self.p2_dice = [random.randint(1, 6), random.randint(1, 6)]
-            self.p2_rerolled = True
-            self.p2_locked = True
-            await _safe_send_ephemeral(interaction, f"Rerolled & locked: {self._fmt_dice(self.p2_dice)}")
+        if interaction.user.id != self.turn_user_id:
+            await _safe_send_ephemeral(interaction, f"Wait for <@{self.turn_user_id}>'s turn.")
+            return
+
+        self._finish_player_turn("p1" if self.turn_user_id == self.p1.id else "p2")
+        self._sync_button_states()
+        await self._finalize_and_edit(interaction)
+
+    @discord.ui.button(label="Double Down", style=discord.ButtonStyle.primary, custom_id="bj_double", row=0)
+    async def double_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished or self.turn_user_id is None:
+            await _safe_send_ephemeral(interaction, "This hand is over.")
+            return
+        if interaction.user.id != self.turn_user_id:
+            await _safe_send_ephemeral(interaction, f"Wait for <@{self.turn_user_id}>'s turn.")
+            return
+        if not self._can_double_current():
+            await _safe_send_ephemeral(interaction, "Double Down is only available on 9–11 with 2 cards.")
+            return
+
+        if self.turn_user_id == self.p1.id:
+            self.p1_doubled = True
+            self.p1_hand.append(self._draw())
+            self._finish_player_turn("p1")
         else:
-            await _safe_send_ephemeral(interaction, "You are not a player in this dice game.")
-            return
+            self.p2_doubled = True
+            self.p2_hand.append(self._draw())
+            self._finish_player_turn("p2")
 
-        self._resolve_if_ready()
-        if self.message is not None:
-            try:
-                await self.message.edit(embed=self.build_embed(), view=self)
-            except discord.HTTPException:
-                pass
-
-    @discord.ui.button(label="Lock In", emoji="✅", style=discord.ButtonStyle.success, row=0)
-    async def lock_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if self.finished:
-            await _safe_send_ephemeral(interaction, "This dice game is already over.")
-            return
-        uid = interaction.user.id
-        if uid == self.p1.id:
-            if self.p1_locked:
-                await _safe_send_ephemeral(interaction, "Your roll is already locked in.")
-                return
-            self.p1_locked = True
-        elif self.p2 and uid == self.p2.id:
-            if self.p2_locked:
-                await _safe_send_ephemeral(interaction, "Your roll is already locked in.")
-                return
-            self.p2_locked = True
-        else:
-            await _safe_send_ephemeral(interaction, "You are not a player in this dice game.")
-            return
-
-        self._resolve_if_ready()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        self._sync_button_states()
+        await self._finalize_and_edit(interaction)
 
 
 # ---------------------------------------------------------------------------
-# 9. Number Guess Race (1–100 Higher/Lower Duel or Solo 7-Try Challenge)
+# 4. Number Guess (Modifiable Range & Attempts)
 # ---------------------------------------------------------------------------
 
-class NumberGuessModal(discord.ui.Modal, title="Guess Secret Number (1–100)"):
-    guess_input = discord.ui.TextInput(
-        label="Enter an integer from 1 to 100",
-        placeholder="50",
-        min_length=1,
-        max_length=3,
-        required=True,
-    )
-
+class NumberGuessModal(discord.ui.Modal):
     def __init__(self, game: "NumberGuessView"):
-        super().__init__()
+        super().__init__(title=f"Guess Secret Number (1–{game.max_num})")
         self.game = game
+        self.guess_input = discord.ui.TextInput(
+            label=f"Enter an integer (1 to {game.max_num})",
+            placeholder=str(game.max_num // 2),
+            min_length=1,
+            max_length=5,
+            required=True,
+        )
+        self.add_item(self.guess_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.game.handle_guess(interaction, self.guess_input.value)
 
 
 class NumberGuessView(BaseMinigameView):
-    def __init__(self, p1: discord.abc.User, p2: discord.abc.User | None):
-        super().__init__(p1, p2, "numberguess", timeout=300)
-        self.secret = random.randint(1, 100)
+    def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
+        super().__init__(bot, p1, p2, rules, timeout=300)
+        self.max_num = rules.ng_max
+        self.max_attempts = rules.ng_attempts
+        self.secret = random.randint(1, self.max_num)
         self.p1_turn = True
-        self.max_solo_tries = 7
         self.history: list[str] = []
         self.finished = False
         self.summary = ""
@@ -1718,27 +1452,29 @@ class NumberGuessView(BaseMinigameView):
             return self.p1
         return self.p1 if self.p1_turn else self.p2
 
-    def build_embed(self) -> discord.Embed:
+    def build_embed(self, extra_note: str = "") -> discord.Embed:
         recent = "\n".join(self.history[-8:]) if self.history else "*No guesses yet.*"
         if self.finished:
             return make_embed(
-                "🔢 Number Guess (1–100) — Complete",
-                f"{self.summary}\n\n**Recent Guesses:**\n{recent}",
+                f"🔢 Number Guess (1–{self.max_num:,}) — Complete",
+                f"**Rules:** {self.rules.summary_text()}\n\n{self.summary}{extra_note}\n\n**Guess Log:**\n{recent}",
                 XM_SUCCESS,
             )
         if self.p2 is None:
-            left = self.max_solo_tries - len(self.history)
+            left = self.max_attempts - len(self.history)
             return make_embed(
-                "🔢 Number Guess (1–100 Solo)",
+                f"🔢 Number Guess (1–{self.max_num:,} Solo)",
                 f"**Player:** {self.p1.mention}\n"
-                f"**Attempts Remaining:** `{left}/{self.max_solo_tries}`\n\n"
+                f"**Rules:** {self.rules.summary_text()}\n"
+                f"**Attempts Left:** `{left}/{self.max_attempts}`\n\n"
                 f"**Guess Log:**\n{recent}",
                 XM_PRIMARY,
             )
         return make_embed(
-            "🔢 Number Guess Race (1–100)",
+            f"🔢 Number Guess Duel (1–{self.max_num:,})",
             f"**Player 1:** {self.p1.mention}\n"
             f"**Player 2:** {self.p2.mention}\n"
+            f"**Rules:** {self.rules.summary_text()}\n"
             f"**Turn:** {self.current_player.mention}\n\n"
             f"**Guess Log:**\n{recent}",
             XM_PRIMARY,
@@ -1746,33 +1482,60 @@ class NumberGuessView(BaseMinigameView):
 
     async def handle_guess(self, interaction: discord.Interaction, raw: str):
         if self.finished:
-            await _safe_send_ephemeral(interaction, "This Number Guess game has already ended.")
+            await _safe_send_ephemeral(interaction, "This game has already ended.")
             return
         if interaction.user.id != self.current_player.id:
             await _safe_send_ephemeral(interaction, f"Wait for {self.current_player.mention}'s turn.")
             return
         cleaned = raw.strip()
-        if not cleaned.isdigit() or not (1 <= int(cleaned) <= 100):
-            await _safe_send_ephemeral(interaction, "Enter a whole number between `1` and `100`.")
+        if not cleaned.isdigit() or not (1 <= int(cleaned) <= self.max_num):
+            await _safe_send_ephemeral(interaction, f"Enter a whole number between `1` and `{self.max_num}`.")
             return
 
         val = int(cleaned)
+        elo_note = ""
         if val == self.secret:
             self.history.append(f"🎯 **{interaction.user.display_name}:** `{val}` — **EXACT MATCH!**")
             self.finished = True
-            self.summary = f"🏆 **{interaction.user.mention}** cracked the secret number **`{self.secret}`**!"
-            self._attach_postgame_buttons(row=1)
+            self.summary = f"🏆 **{interaction.user.mention}** cracked **`{self.secret}`**!"
+            self._attach_postgame_controls(row=1)
+            if self.p2 is None:
+                elo_note = "\n" + await record_match_outcome(
+                    self.bot,
+                    winner=None,
+                    loser=None,
+                    difficulty_mult=self.rules.difficulty_multiplier(),
+                    solo_player=self.p1,
+                    solo_won=True,
+                )
+            else:
+                winner = interaction.user
+                loser = self.p2 if winner.id == self.p1.id else self.p1
+                elo_note = "\n" + await record_match_outcome(
+                    self.bot,
+                    winner=winner,
+                    loser=loser,
+                    difficulty_mult=self.rules.difficulty_multiplier(),
+                )
         else:
             hint = "Higher ⬆️" if val < self.secret else "Lower ⬇️"
             self.history.append(f"• **{interaction.user.display_name}:** `{val}` → {hint}")
-            if self.p2 is None and len(self.history) >= self.max_solo_tries:
+            if self.p2 is None and len(self.history) >= self.max_attempts:
                 self.finished = True
-                self.summary = f"💥 Out of attempts! The secret number was **`{self.secret}`**."
-                self._attach_postgame_buttons(row=1)
+                self.summary = f"💥 Out of guesses! The secret number was **`{self.secret}`**."
+                self._attach_postgame_controls(row=1)
+                elo_note = "\n" + await record_match_outcome(
+                    self.bot,
+                    winner=None,
+                    loser=None,
+                    difficulty_mult=self.rules.difficulty_multiplier(),
+                    solo_player=self.p1,
+                    solo_won=False,
+                )
             elif self.p2 is not None:
                 self.p1_turn = not self.p1_turn
 
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+        await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
 
     @discord.ui.button(label="Make Guess", emoji="🔢", style=discord.ButtonStyle.primary, row=0)
     async def guess_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1786,53 +1549,540 @@ class NumberGuessView(BaseMinigameView):
 
 
 # ---------------------------------------------------------------------------
-# Lobby ("Wait for Player 2 to join" + P1-Only Game Menu)
+# 5. Slots (Modifiable Reels 3–5 & Win Mode: Any 2+ vs Full Line)
+# ---------------------------------------------------------------------------
+
+SLOT_SYMBOLS = ["🍒", "🍋", "🍇", "🔔", "💎", "7️⃣"]
+SLOT_WEIGHTS = [30, 26, 20, 12, 8, 4]
+
+
+class SlotsView(BaseMinigameView):
+    def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
+        super().__init__(bot, p1, p2, rules, timeout=240)
+        self.reels = rules.slots_reels
+        self.mode = rules.slots_mode
+        self.p1_spin: list[str] | None = None
+        self.p2_spin: list[str] | None = None
+        self.finished = False
+        self.summary = ""
+
+    def _roll_reels(self) -> list[str]:
+        return random.choices(SLOT_SYMBOLS, weights=SLOT_WEIGHTS, k=self.reels)
+
+    def _score_spin(self, spin: list[str]) -> tuple[int, str]:
+        counts = Counter(spin)
+        top_sym, top_cnt = counts.most_common(1)[0]
+        sym_rank = SLOT_SYMBOLS.index(top_sym) + 1
+        if top_cnt == self.reels:
+            return 100 + sym_rank * 15, f"**JACKPOT! ({top_cnt}x {top_sym})**"
+        if self.mode == "any" and top_cnt >= 2:
+            return top_cnt * 15 + sym_rank * 3, f"**{top_cnt}x {top_sym}**"
+        return sym_rank, f"High symbol {top_sym} (No match)"
+
+    def _format_spin(self, spin: list[str] | None) -> str:
+        if spin is None:
+            return " | ".join(["❓"] * self.reels)
+        return " | ".join(spin)
+
+    def build_embed(self, extra_note: str = "") -> discord.Embed:
+        if self.p2 is None:
+            desc = (
+                f"**Player:** {self.p1.mention}\n"
+                f"**Rules:** {self.rules.summary_text()}\n\n"
+                f"🎰 `[ {self._format_spin(self.p1_spin)} ]`\n\n"
+                f"{self.summary if self.finished else 'Click **Spin Reels** to pull the lever!'}{extra_note}"
+            )
+            return make_embed("🎰 Slots", desc, XM_SUCCESS if self.finished else XM_PRIMARY)
+
+        desc = (
+            f"**Player 1:** {self.p1.mention} → `[ {self._format_spin(self.p1_spin)} ]`\n"
+            f"**Player 2:** {self.p2.mention} → `[ {self._format_spin(self.p2_spin)} ]`\n"
+            f"**Rules:** {self.rules.summary_text()}\n\n"
+            f"{self.summary if self.finished else 'Both players click **Spin Reels** to compare scores!'}{extra_note}"
+        )
+        return make_embed("🎰 Slots Duel", desc, XM_SUCCESS if self.finished else XM_PRIMARY)
+
+    @discord.ui.button(label="Spin Reels", emoji="🎰", style=discord.ButtonStyle.success, row=0)
+    async def spin_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished:
+            await _safe_send_ephemeral(interaction, "This Slots round is complete.")
+            return
+
+        uid = interaction.user.id
+        elo_note = ""
+
+        if self.p2 is None:
+            if uid != self.p1.id:
+                await _safe_send_ephemeral(interaction, "Only Player 1 can spin this machine.")
+                return
+            self.p1_spin = self._roll_reels()
+            score, label = self._score_spin(self.p1_spin)
+            won = score >= 30
+            self.finished = True
+            self.summary = f"{'🏆 **WINNER!**' if won else '💀 **No Win**'} — {label}"
+            self._attach_postgame_controls(row=1)
+            elo_note = "\n" + await record_match_outcome(
+                self.bot,
+                winner=None,
+                loser=None,
+                difficulty_mult=self.rules.difficulty_multiplier(),
+                solo_player=self.p1,
+                solo_won=won,
+            )
+            await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
+            return
+
+        if uid == self.p1.id:
+            if self.p1_spin is not None:
+                await _safe_send_ephemeral(interaction, "You already spun your reels!")
+                return
+            self.p1_spin = self._roll_reels()
+        elif uid == self.p2.id:
+            if self.p2_spin is not None:
+                await _safe_send_ephemeral(interaction, "You already spun your reels!")
+                return
+            self.p2_spin = self._roll_reels()
+        else:
+            await _safe_send_ephemeral(interaction, "You are not a player in this Slots duel.")
+            return
+
+        if self.p1_spin is not None and self.p2_spin is not None:
+            s1, l1 = self._score_spin(self.p1_spin)
+            s2, l2 = self._score_spin(self.p2_spin)
+            self.finished = True
+            self._attach_postgame_controls(row=1)
+            if s1 > s2:
+                self.summary = f"🏆 **{self.p1.mention} wins!** ({l1} vs {l2})"
+                elo_note = "\n" + await record_match_outcome(
+                    self.bot, winner=self.p1, loser=self.p2, difficulty_mult=self.rules.difficulty_multiplier()
+                )
+            elif s2 > s1:
+                self.summary = f"🏆 **{self.p2.mention} wins!** ({l2} vs {l1})"
+                elo_note = "\n" + await record_match_outcome(
+                    self.bot, winner=self.p2, loser=self.p1, difficulty_mult=self.rules.difficulty_multiplier()
+                )
+            else:
+                self.summary = f"🤝 **Tie!** ({l1})"
+
+        await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
+
+
+# ---------------------------------------------------------------------------
+# 6. Poker (5-Card Draw with Secret Hands, Discards, & Wild Deuces Modifier)
+# ---------------------------------------------------------------------------
+
+POKER_RANK_ORDER = {"2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "10": 10, "J": 11, "Q": 12, "K": 13, "A": 14}
+POKER_HAND_NAMES = {
+    9: "Five of a Kind",
+    8: "Straight Flush",
+    7: "Four of a Kind",
+    6: "Full House",
+    5: "Flush",
+    4: "Straight",
+    3: "Three of a Kind",
+    2: "Two Pair",
+    1: "One Pair",
+    0: "High Card",
+}
+
+
+def _eval_5card(hand: list[str], wild_deuces: bool = False) -> tuple[int, list[int]]:
+    def _eval_plain(cards: list[str]) -> tuple[int, list[int]]:
+        vals = sorted([POKER_RANK_ORDER[c[:-1]] for c in cards], reverse=True)
+        suits = [c[-1] for c in cards]
+        is_flush = len(set(suits)) == 1
+        unique_vals = sorted(set(vals), reverse=True)
+        is_straight = False
+        straight_high = 0
+        if len(unique_vals) == 5:
+            if unique_vals[0] - unique_vals[4] == 4:
+                is_straight = True
+                straight_high = unique_vals[0]
+            elif unique_vals == [14, 5, 4, 3, 2]:
+                is_straight = True
+                straight_high = 5
+
+        counts = Counter(vals)
+        grouped = sorted(counts.items(), key=lambda x: (x[1], x[0]), reverse=True)
+        freq = [g[1] for g in grouped]
+        ordered_ranks = [g[0] for g in grouped]
+
+        if freq[0] == 5:
+            return 9, ordered_ranks
+        if is_straight and is_flush:
+            return 8, [straight_high]
+        if freq[0] == 4:
+            return 7, ordered_ranks
+        if freq == [3, 2]:
+            return 6, ordered_ranks
+        if is_flush:
+            return 5, vals
+        if is_straight:
+            return 4, [straight_high]
+        if freq[0] == 3:
+            return 3, ordered_ranks
+        if freq == [2, 2, 1]:
+            return 2, ordered_ranks
+        if freq[0] == 2:
+            return 1, ordered_ranks
+        return 0, vals
+
+    if not wild_deuces:
+        return _eval_plain(hand)
+
+    deuces = [c for c in hand if c[:-1] == "2"]
+    non_deuces = [c for c in hand if c[:-1] != "2"]
+    if not deuces:
+        return _eval_plain(hand)
+    if len(deuces) >= 4:
+        return 9, [14]
+
+    best = (-1, [0])
+    target_suit = non_deuces[0][-1] if non_deuces else "♠"
+    fast_subs = [f"{r}{target_suit}" for r in RANKS if r != "2"] + [f"{r}♥" for r in RANKS if r != "2"]
+    all_subs = list(dict.fromkeys(fast_subs))
+
+    def _search(idx: int, current: list[str]):
+        nonlocal best
+        if idx == len(deuces):
+            score = _eval_plain(non_deuces + current)
+            if score > best:
+                best = score
+            return
+        for c in all_subs:
+            _search(idx + 1, current + [c])
+
+    _search(0, [])
+    return best
+
+
+class PokerDiscardModal(discord.ui.Modal):
+    def __init__(self, game: "PokerDrawView", is_p1: bool):
+        super().__init__(title=f"Discard up to {game.max_discards} Cards")
+        self.game = game
+        self.is_p1 = is_p1
+        self.discard_field = discord.ui.TextInput(
+            label="Card positions to swap (1–5) or 'none'",
+            placeholder="e.g. 2 4 5  (or type none to stand pat)",
+            min_length=1,
+            max_length=15,
+            required=True,
+        )
+        self.add_item(self.discard_field)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.game.apply_discard(interaction, self.is_p1, self.discard_field.value)
+
+
+class PokerDrawView(BaseMinigameView):
+    def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
+        super().__init__(bot, p1, p2, rules, timeout=360)
+        self.max_discards = rules.poker_max_discards
+        self.wild_deuces = rules.poker_wild_deuces
+        self.deck = _new_shoe(1)
+
+        self.p1_hand = [self.deck.pop() for _ in range(5)]
+        self.p1_ready = False
+
+        self.p2_hand = [self.deck.pop() for _ in range(5)] if p2 else []
+        self.p2_ready = False if p2 else True
+
+        self.house_hand = [self.deck.pop() for _ in range(5)] if not p2 else []
+        self.finished = False
+        self.summary = ""
+
+    def _fmt_cards(self, cards: list[str], numbered: bool = False) -> str:
+        if numbered:
+            return "  ".join(f"`[{i+1}] {c}`" for i, c in enumerate(cards))
+        return " ".join(f"`{c}`" for c in cards)
+
+    def _house_auto_draw(self):
+        if self.max_discards <= 0:
+            return
+        vals = [c[:-1] for c in self.house_hand]
+        counts = Counter(vals)
+        keep = [c for c in self.house_hand if counts[c[:-1]] >= 2 or (self.wild_deuces and c[:-1] == "2")]
+        swaps = min(self.max_discards, 5 - len(keep))
+        new_hand = keep + [c for c in self.house_hand if c not in keep][swaps:]
+        while len(new_hand) < 5:
+            new_hand.append(self.deck.pop())
+        self.house_hand = new_hand
+
+    async def apply_discard(self, interaction: discord.Interaction, is_p1: bool, raw: str):
+        expected_id = self.p1.id if is_p1 else (self.p2.id if self.p2 else -1)
+        if interaction.user.id != expected_id:
+            await _safe_send_ephemeral(interaction, "This discard prompt belongs to another player.")
+            return
+        if self.finished:
+            await _safe_send_ephemeral(interaction, "This Poker hand is already finished.")
+            return
+        if (is_p1 and self.p1_ready) or (not is_p1 and self.p2_ready):
+            await _safe_send_ephemeral(interaction, "You have already locked in your final hand.")
+            return
+
+        cleaned = raw.strip().lower()
+        indices: set[int] = set()
+        if cleaned not in {"none", "0", "stand", "keep"}:
+            tokens = cleaned.replace(",", " ").split()
+            for tok in tokens:
+                if not tok.isdigit() or not (1 <= int(tok) <= 5):
+                    await _safe_send_ephemeral(interaction, "Enter card numbers `1` through `5` (e.g. `1 3`) or `none`.")
+                    return
+                indices.add(int(tok) - 1)
+            if len(indices) > self.max_discards:
+                await _safe_send_ephemeral(interaction, f"You can discard at most **{self.max_discards}** cards.")
+                return
+
+        hand = self.p1_hand if is_p1 else self.p2_hand
+        for idx in sorted(indices):
+            hand[idx] = self.deck.pop()
+
+        if is_p1:
+            self.p1_ready = True
+        else:
+            self.p2_ready = True
+
+        await _safe_send_ephemeral(interaction, f"✅ Final Hand Locked: {self._fmt_cards(hand)}")
+
+        elo_note = ""
+        if self.p1_ready and self.p2_ready:
+            self.finished = True
+            self._attach_postgame_controls(row=1)
+            s1 = _eval_5card(self.p1_hand, self.wild_deuces)
+            name1 = POKER_HAND_NAMES[s1[0]]
+
+            if self.p2 is None:
+                self._house_auto_draw()
+                sh = _eval_5card(self.house_hand, self.wild_deuces)
+                nameh = POKER_HAND_NAMES[sh[0]]
+                if s1 > sh:
+                    self.summary = f"🏆 **{self.p1.mention} wins!** (`{name1}` vs House `{nameh}`)"
+                    elo_note = "\n" + await record_match_outcome(
+                        self.bot, None, None, self.rules.difficulty_multiplier(), solo_player=self.p1, solo_won=True
+                    )
+                elif sh > s1:
+                    self.summary = f"♠️ House wins (`{nameh}` vs `{name1}`)."
+                    elo_note = "\n" + await record_match_outcome(
+                        self.bot, None, None, self.rules.difficulty_multiplier(), solo_player=self.p1, solo_won=False
+                    )
+                else:
+                    self.summary = f"🤝 **Split Pot (Tie)!** Both hold `{name1}`."
+            else:
+                s2 = _eval_5card(self.p2_hand, self.wild_deuces)
+                name2 = POKER_HAND_NAMES[s2[0]]
+                if s1 > s2:
+                    self.summary = f"🏆 **{self.p1.mention} wins!** (`{name1}` vs `{name2}`)"
+                    elo_note = "\n" + await record_match_outcome(
+                        self.bot, winner=self.p1, loser=self.p2, difficulty_mult=self.rules.difficulty_multiplier()
+                    )
+                elif s2 > s1:
+                    self.summary = f"🏆 **{self.p2.mention} wins!** (`{name2}` vs `{name1}`)"
+                    elo_note = "\n" + await record_match_outcome(
+                        self.bot, winner=self.p2, loser=self.p1, difficulty_mult=self.rules.difficulty_multiplier()
+                    )
+                else:
+                    self.summary = f"🤝 **Split Pot (Tie)!** Both hold `{name1}`."
+
+        if self.message is not None:
+            try:
+                await self.message.edit(embed=self.build_embed(extra_note=elo_note), view=self)
+            except discord.HTTPException:
+                pass
+
+    def build_embed(self, extra_note: str = "") -> discord.Embed:
+        if self.finished:
+            if self.p2 is None:
+                body = (
+                    f"**{self.p1.display_name}:** {self._fmt_cards(self.p1_hand)} — **{POKER_HAND_NAMES[_eval_5card(self.p1_hand, self.wild_deuces)[0]]}**\n"
+                    f"**House:** {self._fmt_cards(self.house_hand)} — **{POKER_HAND_NAMES[_eval_5card(self.house_hand, self.wild_deuces)[0]]}**"
+                )
+            else:
+                body = (
+                    f"**{self.p1.display_name}:** {self._fmt_cards(self.p1_hand)} — **{POKER_HAND_NAMES[_eval_5card(self.p1_hand, self.wild_deuces)[0]]}**\n"
+                    f"**{self.p2.display_name}:** {self._fmt_cards(self.p2_hand)} — **{POKER_HAND_NAMES[_eval_5card(self.p2_hand, self.wild_deuces)[0]]}**"
+                )
+            return make_embed(
+                "♠️ Poker (5-Card Draw) — Showdown",
+                f"**Rules:** {self.rules.summary_text()}\n\n{body}\n\n{self.summary}{extra_note}",
+                XM_SUCCESS,
+            )
+
+        p1_st = "✅ Locked" if self.p1_ready else "⏳ Drawing"
+        if self.p2 is None:
+            return make_embed(
+                "♠️ Poker (5-Card Draw vs House)",
+                f"**Player:** {self.p1.mention} ({p1_st})\n"
+                f"**Rules:** {self.rules.summary_text()}\n\n"
+                f"Click **View Hand** to see your 5 cards privately, then **Discard / Lock Hand**.",
+                XM_PRIMARY,
+            )
+        p2_st = "✅ Locked" if self.p2_ready else "⏳ Drawing"
+        return make_embed(
+            "♠️ Poker (5-Card Draw)",
+            f"**Player 1:** {self.p1.mention} ({p1_st})\n"
+            f"**Player 2:** {self.p2.mention} ({p2_st})\n"
+            f"**Rules:** {self.rules.summary_text()}\n\n"
+            f"Click **View Hand** to check your cards secretly, then **Discard / Lock Hand**.",
+            XM_PRIMARY,
+        )
+
+    @discord.ui.button(label="View Hand", emoji="👀", style=discord.ButtonStyle.secondary, row=0)
+    async def view_hand_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if uid == self.p1.id:
+            await _safe_send_ephemeral(interaction, f"**Your Cards:** {self._fmt_cards(self.p1_hand, numbered=True)}")
+        elif self.p2 and uid == self.p2.id:
+            await _safe_send_ephemeral(interaction, f"**Your Cards:** {self._fmt_cards(self.p2_hand, numbered=True)}")
+        else:
+            await _safe_send_ephemeral(interaction, "You are not seated at this Poker table.")
+
+    @discord.ui.button(label="Discard / Lock Hand", emoji="🃏", style=discord.ButtonStyle.primary, row=0)
+    async def draw_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finished:
+            await _safe_send_ephemeral(interaction, "This hand is already finished.")
+            return
+        uid = interaction.user.id
+        if uid == self.p1.id:
+            if self.p1_ready:
+                await _safe_send_ephemeral(interaction, "Your final hand is already locked.")
+                return
+            await interaction.response.send_modal(PokerDiscardModal(self, is_p1=True))
+        elif self.p2 and uid == self.p2.id:
+            if self.p2_ready:
+                await _safe_send_ephemeral(interaction, "Your final hand is already locked.")
+                return
+            await interaction.response.send_modal(PokerDiscardModal(self, is_p1=False))
+        else:
+            await _safe_send_ephemeral(interaction, "You are not seated at this Poker table.")
+
+
+# ---------------------------------------------------------------------------
+# 7. Coinflip (Modifiable Best-of Series: 1, 3, 5, 7, or 9)
+# ---------------------------------------------------------------------------
+
+class CoinflipView(BaseMinigameView):
+    def __init__(self, bot: commands.Bot | None, p1: discord.abc.User, p2: discord.abc.User | None, rules: GameRules):
+        super().__init__(bot, p1, p2, rules, timeout=240)
+        self.best_of = rules.cf_best_of
+        self.needed_wins = (self.best_of // 2) + 1
+        self.p1_score = 0
+        self.p2_score = 0
+        self.round_num = 1
+        self.last_flip_note = "Call **Heads** or **Tails** to start!"
+        self.finished = False
+        self.summary = ""
+
+    def build_embed(self, extra_note: str = "") -> discord.Embed:
+        opp_name = self.p2.display_name if self.p2 else "House"
+        header = (
+            f"**{self.p1.display_name}:** `{self.p1_score}` | **{opp_name}:** `{self.p2_score}` "
+            f"*(First to `{self.needed_wins}`)*\n"
+            f"**Rules:** {self.rules.summary_text()}\n\n"
+            f"{self.last_flip_note}"
+        )
+        if self.finished:
+            return make_embed(
+                f"🪙 Coinflip (Best of {self.best_of}) — Final",
+                f"{header}\n\n{self.summary}{extra_note}",
+                XM_SUCCESS,
+            )
+        return make_embed(
+            f"🪙 Coinflip — Round {self.round_num} (Best of {self.best_of})",
+            f"{header}\n\n{self.p1.mention}, call **Heads** or **Tails**!",
+            XM_PRIMARY,
+        )
+
+    async def _flip(self, interaction: discord.Interaction, call: Literal["heads", "tails"]):
+        if self.finished:
+            await _safe_send_ephemeral(interaction, "This Coinflip series is over.")
+            return
+        if interaction.user.id != self.p1.id:
+            await _safe_send_ephemeral(interaction, f"Only {self.p1.mention} calls the coin.")
+            return
+
+        outcome: Literal["heads", "tails"] = random.choice(["heads", "tails"])
+        p1_hit = call == outcome
+        if p1_hit:
+            self.p1_score += 1
+        else:
+            self.p2_score += 1
+
+        opp_label = self.p2.mention if self.p2 else "House"
+        self.last_flip_note = (
+            f"🪙 Round {self.round_num}: Landed **{outcome.title()}** — "
+            f"{f'✅ {self.p1.mention} scored!' if p1_hit else f'❌ {opp_label} scored!'}"
+        )
+        self.round_num += 1
+
+        elo_note = ""
+        if self.p1_score >= self.needed_wins or self.p2_score >= self.needed_wins:
+            self.finished = True
+            self._attach_postgame_controls(row=1)
+            p1_won = self.p1_score > self.p2_score
+            if self.p2 is None:
+                self.summary = f"🏆 **{self.p1.mention} wins the series!**" if p1_won else "💀 **House wins the series!**"
+                elo_note = "\n" + await record_match_outcome(
+                    self.bot, None, None, self.rules.difficulty_multiplier(), solo_player=self.p1, solo_won=p1_won
+                )
+            else:
+                winner = self.p1 if p1_won else self.p2
+                loser = self.p2 if p1_won else self.p1
+                self.summary = f"🏆 **{winner.mention} wins the series!**"
+                elo_note = "\n" + await record_match_outcome(
+                    self.bot, winner=winner, loser=loser, difficulty_mult=self.rules.difficulty_multiplier()
+                )
+
+        await interaction.response.edit_message(embed=self.build_embed(extra_note=elo_note), view=self)
+
+    @discord.ui.button(label="Heads", style=discord.ButtonStyle.primary, row=0)
+    async def heads_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._flip(interaction, "heads")
+
+    @discord.ui.button(label="Tails", style=discord.ButtonStyle.secondary, row=0)
+    async def tails_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._flip(interaction, "tails")
+
+
+# ---------------------------------------------------------------------------
+# Launcher & P1-Only Customizable Menu Lobby (With Both Players' Leaderboard Stats)
 # ---------------------------------------------------------------------------
 
 async def _launch_game_on_message(
     interaction: discord.Interaction,
+    bot: commands.Bot | None,
     p1: discord.abc.User,
     p2: discord.abc.User | None,
-    game_key: str,
+    rules: GameRules,
 ) -> bool:
+    game_key = rules.game_key
     if game_key in TWO_PLAYER_ONLY_GAMES and p2 is None:
         await _safe_send_ephemeral(
             interaction,
-            f"**{_game_title(game_key)}** requires Player 2 before starting.",
+            f"**{_game_title(game_key)}** requires Player 2 to join before starting.",
         )
         return False
 
     if p2 is not None and p2.id == p1.id and game_key in TWO_PLAYER_ONLY_GAMES:
-        await _safe_send_ephemeral(
-            interaction,
-            "Player 1 and Player 2 must be different users for this game.",
-        )
+        await _safe_send_ephemeral(interaction, "Player 1 and Player 2 must be different users.")
         return False
 
     view: BaseMinigameView
-    if game_key == "rps":
+    if game_key == "connect4":
         assert p2 is not None
-        view = RPSMatchView(p1, p2)
-    elif game_key == "coinflip":
-        view = CoinflipView(p1, p2)
-    elif game_key == "blackjack":
-        view = BlackjackView(p1, p2)
-    elif game_key == "chess":
-        assert p2 is not None
-        view = ChessMatchView(p1, p2)
+        view = ConnectGameView(bot, p1, p2, rules)
     elif game_key == "tictactoe":
         assert p2 is not None
-        view = TicTacToeView(p1, p2)
-    elif game_key in {"connect4", "connect6", "connect8"}:
-        assert p2 is not None
-        view = ConnectNView(p1, p2, game_key=game_key)
-    elif game_key == "battleship":
-        assert p2 is not None
-        view = BattleshipView(p1, p2)
-    elif game_key == "dice":
-        view = HighLowDiceView(p1, p2)
+        view = TicTacToeView(bot, p1, p2, rules)
+    elif game_key == "blackjack":
+        view = BlackjackView(bot, p1, p2, rules)
     elif game_key == "numberguess":
-        view = NumberGuessView(p1, p2)
+        view = NumberGuessView(bot, p1, p2, rules)
+    elif game_key == "slots":
+        view = SlotsView(bot, p1, p2, rules)
+    elif game_key == "poker":
+        view = PokerDrawView(bot, p1, p2, rules)
+    elif game_key == "coinflip":
+        view = CoinflipView(bot, p1, p2, rules)
     else:
         await _safe_send_ephemeral(interaction, f"Unsupported game `{game_key}`.")
         return False
@@ -1848,17 +2098,19 @@ async def _launch_game_on_message(
 
 
 class GameSelectMenu(discord.ui.Select["MinigameLobbyView"]):
-    def __init__(self, has_p2: bool):
+    def __init__(self, selected_key: str, has_p2: bool):
         options = [
             discord.SelectOption(
                 label=_game_title(g),
                 value=g,
-                description="2 players required" if (g in TWO_PLAYER_ONLY_GAMES and not has_p2) else "Ready to play",
+                emoji=_game_emoji(g),
+                default=(g == selected_key),
+                description="2 players required" if (g in TWO_PLAYER_ONLY_GAMES and not has_p2) else "Solo or 1v1 • Customizable",
             )
             for g in GAME_KEYS
         ]
         super().__init__(
-            placeholder="Player 1: Select a minigame from the menu...",
+            placeholder="Player 1: Choose a minigame...",
             min_values=1,
             max_values=1,
             options=options,
@@ -1871,27 +2123,33 @@ class GameSelectMenu(discord.ui.Select["MinigameLobbyView"]):
         if interaction.user.id != lobby.p1.id:
             await _safe_send_ephemeral(
                 interaction,
-                f"Only Player 1 ({lobby.p1.mention}) can choose a game from the menu.",
+                f"Only Player 1 ({lobby.p1.mention}) can choose or modify games in this menu.",
             )
             return
 
-        selected_game = self.values[0]
-        started = await _launch_game_on_message(interaction, lobby.p1, lobby.p2, selected_game)
-        if started:
-            lobby.stop()
+        chosen = self.values[0]
+        if chosen != lobby.selected_game:
+            lobby.selected_game = chosen
+            lobby.rules = GameRules(game_key=chosen, modified=False)
+        lobby._rebuild_ui()
+        await interaction.response.edit_message(embed=lobby.build_embed(), view=lobby)
 
 
 class MinigameLobbyView(discord.ui.View):
     def __init__(
         self,
+        bot: commands.Bot | None,
         p1: discord.abc.User,
         p2: discord.abc.User | None = None,
-        preselected_game: str | None = None,
+        stats_cache: dict[int, PlayerStats] | None = None,
     ):
-        super().__init__(timeout=300)
+        super().__init__(timeout=360)
+        self.bot = bot
         self.p1 = p1
         self.p2 = p2
-        self.preselected_game = preselected_game
+        self.stats_cache: dict[int, PlayerStats] = stats_cache or {}
+        self.selected_game: str = "connect4"
+        self.rules: GameRules = GameRules(game_key="connect4", modified=False)
         self.closed = False
         self.message: discord.Message | None = None
         self._rebuild_ui()
@@ -1901,85 +2159,201 @@ class MinigameLobbyView(discord.ui.View):
         if self.closed:
             return
 
+        # Row 0: P1-only game dropdown
+        self.add_item(GameSelectMenu(selected_key=self.selected_game, has_p2=self.p2 is not None))
+
+        # Row 1: P1 start & customization controls
+        needs_p2 = self.selected_game in TWO_PLAYER_ONLY_GAMES and self.p2 is None
+        start_label = "Start Modified" if self.rules.modified else "Start Default"
+        start_btn = discord.ui.Button(
+            label=start_label,
+            emoji="▶️",
+            style=discord.ButtonStyle.success,
+            disabled=needs_p2,
+            row=1,
+        )
+        start_btn.callback = self._on_start
+        self.add_item(start_btn)
+
+        preset_btn = discord.ui.Button(
+            label="Cycle Preset",
+            emoji="🎛️",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        preset_btn.callback = self._on_preset
+        self.add_item(preset_btn)
+
+        mod_btn = discord.ui.Button(
+            label="Custom Rules",
+            emoji="⚙️",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        mod_btn.callback = self._on_modify
+        self.add_item(mod_btn)
+
+        if self.rules.modified:
+            reset_btn = discord.ui.Button(
+                label="Reset",
+                emoji="↩️",
+                style=discord.ButtonStyle.secondary,
+                row=1,
+            )
+            reset_btn.callback = self._on_reset_rules
+            self.add_item(reset_btn)
+
+        # Row 2: Player 2 seat controls + Refresh Stats + Close
         if self.p2 is None:
             join_btn = discord.ui.Button(
                 label="Join as Player 2",
                 emoji="🎮",
                 style=discord.ButtonStyle.success,
-                row=0,
+                row=2,
             )
             join_btn.callback = self._on_join
             self.add_item(join_btn)
-
-            cancel_btn = discord.ui.Button(
-                label="Cancel Lobby",
-                style=discord.ButtonStyle.danger,
-                row=0,
-            )
-            cancel_btn.callback = self._on_cancel
-            self.add_item(cancel_btn)
         else:
-            self.add_item(GameSelectMenu(has_p2=True))
             leave_btn = discord.ui.Button(
-                label="Cancel Match",
-                style=discord.ButtonStyle.danger,
-                row=1,
+                label="Leave Seat (P2)",
+                emoji="🚪",
+                style=discord.ButtonStyle.secondary,
+                row=2,
             )
-            leave_btn.callback = self._on_cancel
+            leave_btn.callback = self._on_leave_p2
             self.add_item(leave_btn)
+
+        refresh_btn = discord.ui.Button(
+            label="Refresh Stats",
+            emoji="🔄",
+            style=discord.ButtonStyle.secondary,
+            row=2,
+        )
+        refresh_btn.callback = self._on_refresh_stats
+        self.add_item(refresh_btn)
+
+        cancel_btn = discord.ui.Button(
+            label="Close",
+            emoji="✖️",
+            style=discord.ButtonStyle.danger,
+            row=2,
+        )
+        cancel_btn.callback = self._on_cancel
+        self.add_item(cancel_btn)
 
     def build_embed(self) -> discord.Embed:
         if self.closed:
-            return make_embed("🎮 Minigame Lobby Closed", "This lobby was cancelled.", XM_ERROR)
+            return make_embed("🎮 Minigame Menu Closed", "This lobby was closed.", XM_ERROR)
 
-        if self.p2 is None:
-            queued_note = (
-                f"**Queued Game:** **{_game_title(self.preselected_game)}**\n"
-                if self.preselected_game
-                else ""
-            )
-            return make_embed(
-                "🎮 Minigame Lobby — Waiting for Player 2",
-                f"**Player 1:** {self.p1.mention}\n"
-                f"**Player 2:** *Waiting for Player 2 to join...*\n"
-                f"{queued_note}\n"
-                f"Click **Join as Player 2** below to enter the match.",
-                XM_PRIMARY,
-            )
+        p1_stat, p1_rank = _get_player_stat_and_rank(self.stats_cache, self.p1.id)
+        p1_card = f"{self.p1.mention}\n{_format_lobby_player_card(p1_stat, p1_rank)}"
 
-        return make_embed(
-            "🎮 Minigame Lobby Ready",
-            f"**Player 1:** {self.p1.mention} *(Game Selector)*\n"
-            f"**Player 2:** {self.p2.mention} *(Joined)*\n\n"
-            f"{self.p1.mention}, choose a game from the **menu** below to start!",
-            XM_SUCCESS,
+        if self.p2 is not None:
+            p2_stat, p2_rank = _get_player_stat_and_rank(self.stats_cache, self.p2.id)
+            p2_card = f"{self.p2.mention}\n{_format_lobby_player_card(p2_stat, p2_rank)}"
+            win_gain, lose_drop = _compute_1v1_elo_deltas(
+                p1_stat.elo, p2_stat.elo, self.rules.difficulty_multiplier()
+            )
+            stakes_text = (
+                f"⚔️ **1v1 Stakes ({self.p1.display_name}):** `+{win_gain}` Elo on win / `{lose_drop}` Elo on loss"
+            )
+        else:
+            p2_card = "*Open Seat*\nClick **Join as Player 2** below to challenge!\n*(Solo games can start immediately)*"
+            solo_gain = _compute_solo_elo_delta(p1_stat.elo, True, self.rules.difficulty_multiplier())
+            stakes_text = f"🎯 **Solo Stakes ({self.p1.display_name}):** `+{solo_gain}` Elo on win"
+
+        needs_p2 = self.selected_game in TWO_PLAYER_ONLY_GAMES and self.p2 is None
+        status_banner = (
+            f"⚠️ **{_game_title(self.selected_game)}** requires **Player 2** to join before starting."
+            if needs_p2
+            else f"✅ **Ready to launch!** {self.p1.mention} controls game selection and rule customization."
         )
 
-    async def _on_join(self, interaction: discord.Interaction):
-        if self.closed:
-            await _safe_send_ephemeral(interaction, "This lobby is closed.")
-            return
-        if interaction.user.id == self.p1.id:
-            await _safe_send_ephemeral(interaction, "You are already Player 1! Wait for another user to join.")
-            return
-        if self.p2 is not None:
-            await _safe_send_ephemeral(interaction, f"{self.p2.mention} has already joined as Player 2.")
-            return
+        fields = [
+            ("👤 Player 1 (Host)", p1_card, True),
+            ("👥 Player 2 (Opponent)", p2_card, True),
+            (
+                f"{_game_emoji(self.selected_game)} Selected Game & Rules",
+                f"**Game:** **{_game_title(self.selected_game)}**\n"
+                f"**Rules:** {self.rules.summary_text()}\n"
+                f"**Difficulty:** {self.rules.difficulty_bar()}\n"
+                f"{stakes_text}",
+                False,
+            ),
+        ]
 
-        self.p2 = interaction.user
-        if self.preselected_game is not None:
-            started = await _launch_game_on_message(interaction, self.p1, self.p2, self.preselected_game)
-            if started:
-                self.stop()
-                return
+        return make_embed(
+            "🎮 X Management — Minigame Arena",
+            status_banner,
+            XM_SUCCESS if not needs_p2 else XM_PRIMARY,
+            fields=fields,
+        )
 
+    async def _on_preset(self, interaction: discord.Interaction):
+        if interaction.user.id != self.p1.id:
+            await _safe_send_ephemeral(interaction, f"Only Player 1 ({self.p1.mention}) can change presets.")
+            return
+        self.rules.cycle_preset()
         self._rebuild_ui()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    async def _on_cancel(self, interaction: discord.Interaction):
+    async def _on_modify(self, interaction: discord.Interaction):
+        if interaction.user.id != self.p1.id:
+            await _safe_send_ephemeral(interaction, f"Only Player 1 ({self.p1.mention}) can modify game rules.")
+            return
+        await interaction.response.send_modal(RuleModifierModal(self, self.selected_game))
+
+    async def _on_reset_rules(self, interaction: discord.Interaction):
+        if interaction.user.id != self.p1.id:
+            await _safe_send_ephemeral(interaction, f"Only Player 1 ({self.p1.mention}) can reset rules.")
+            return
+        self.rules = GameRules(game_key=self.selected_game, modified=False)
+        self._rebuild_ui()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_start(self, interaction: discord.Interaction):
+        if interaction.user.id != self.p1.id:
+            await _safe_send_ephemeral(interaction, f"Only Player 1 ({self.p1.mention}) can start the game.")
+            return
+        started = await _launch_game_on_message(interaction, self.bot, self.p1, self.p2, self.rules)
+        if started:
+            self.stop()
+
+    async def _on_join(self, interaction: discord.Interaction):
+        if interaction.user.id == self.p1.id:
+            await _safe_send_ephemeral(
+                interaction, "You are already Player 1! Wait for an opponent or start a solo game."
+            )
+            return
+        if self.p2 is not None:
+            await _safe_send_ephemeral(interaction, f"{self.p2.mention} already joined as Player 2.")
+            return
+        self.p2 = interaction.user
+        _, _, fresh_stats = await _load_channel_leaderboard(self.bot)
+        self.stats_cache = fresh_stats
+        self._rebuild_ui()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_leave_p2(self, interaction: discord.Interaction):
+        if self.p2 is None or interaction.user.id not in {self.p2.id, self.p1.id}:
+            await _safe_send_ephemeral(interaction, "Only Player 1 or Player 2 can clear the Player 2 seat.")
+            return
+        self.p2 = None
+        self._rebuild_ui()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_refresh_stats(self, interaction: discord.Interaction):
         allowed = {self.p1.id} | ({self.p2.id} if self.p2 else set())
         if interaction.user.id not in allowed:
-            await _safe_send_ephemeral(interaction, "Only players in this match can cancel it.")
+            await _safe_send_ephemeral(interaction, "Only players in this lobby can refresh stats.")
+            return
+        _, _, fresh_stats = await _load_channel_leaderboard(self.bot)
+        self.stats_cache = fresh_stats
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    async def _on_cancel(self, interaction: discord.Interaction):
+        if interaction.user.id != self.p1.id:
+            await _safe_send_ephemeral(interaction, f"Only Player 1 ({self.p1.mention}) can close this menu.")
             return
         self.closed = True
         self._rebuild_ui()
@@ -1992,7 +2366,7 @@ class MinigameLobbyView(discord.ui.View):
         if self.message is not None:
             try:
                 await self.message.edit(
-                    embed=make_embed("🎮 Minigame Lobby Expired", "Lobby timed out due to inactivity.", XM_ERROR),
+                    embed=make_embed("🎮 Minigame Menu Expired", "Menu closed due to inactivity.", XM_ERROR),
                     view=self,
                 )
             except discord.HTTPException:
@@ -2000,181 +2374,42 @@ class MinigameLobbyView(discord.ui.View):
 
 
 # ---------------------------------------------------------------------------
-# User Resolver & Command Entrypoints (!minigame & /minigame)
+# Cog & Menu-Only Entrypoints (!minigame, /minigame, !leaderboard, /leaderboard)
 # ---------------------------------------------------------------------------
-
-async def _resolve_user(
-    bot: commands.Bot, raw: str | None, guild: discord.Guild | None
-) -> tuple[discord.abc.User | None, str | None]:
-    if not raw:
-        return None, None
-    token = raw.strip().lstrip("<@!").rstrip(">")
-    if token.isdigit():
-        uid = int(token)
-        if guild:
-            member = guild.get_member(uid)
-            if member:
-                return member, None
-            try:
-                return await guild.fetch_member(uid), None
-            except discord.NotFound:
-                pass
-        cached = bot.get_user(uid)
-        if cached:
-            return cached, None
-        try:
-            return await bot.fetch_user(uid), None
-        except discord.NotFound:
-            return None, f"No user found matching `{raw}`."
-
-    needle = raw.strip().lower().lstrip("@")
-    if guild:
-        for m in guild.members:
-            if (
-                m.name.lower() == needle
-                or m.display_name.lower() == needle
-                or (m.global_name and m.global_name.lower() == needle)
-            ):
-                return m, None
-        try:
-            matches = await guild.query_members(query=needle, limit=10)
-            for m in matches:
-                if (
-                    m.name.lower() == needle
-                    or m.display_name.lower() == needle
-                    or (m.global_name and m.global_name.lower() == needle)
-                ):
-                    return m, None
-        except Exception:
-            pass
-
-    for u in bot.users:
-        if u.name.lower() == needle or (u.global_name and u.global_name.lower() == needle):
-            return u, None
-
-    return None, f"Could not find user `{raw}`."
-
-
-def _build_direct_game(
-    p1: discord.abc.User, p2: discord.abc.User | None, game_key: str
-) -> tuple[discord.Embed | None, discord.ui.View | None, str | None]:
-    if game_key in TWO_PLAYER_ONLY_GAMES and p2 is None:
-        # Open a lobby with the chosen game pre-queued so Player 2 can join with 1 click
-        lobby = MinigameLobbyView(p1=p1, p2=None, preselected_game=game_key)
-        return lobby.build_embed(), lobby, None
-    if p2 is not None and p2.id == p1.id and game_key in TWO_PLAYER_ONLY_GAMES:
-        return None, None, "Choose another user to play against."
-
-    if game_key == "rps":
-        assert p2 is not None
-        view = RPSMatchView(p1, p2)
-        return view.build_embed(), view, None
-    if game_key == "coinflip":
-        view = CoinflipView(p1, p2)
-        return view.build_embed(), view, None
-    if game_key == "blackjack":
-        view = BlackjackView(p1, p2)
-        return view.build_embed(), view, None
-    if game_key == "chess":
-        assert p2 is not None
-        view = ChessMatchView(p1, p2)
-        return view.build_embed(), view, None
-    if game_key == "tictactoe":
-        assert p2 is not None
-        view = TicTacToeView(p1, p2)
-        return view.build_embed(), view, None
-    if game_key in {"connect4", "connect6", "connect8"}:
-        assert p2 is not None
-        view = ConnectNView(p1, p2, game_key=game_key)
-        return view.build_embed(), view, None
-    if game_key == "battleship":
-        assert p2 is not None
-        view = BattleshipView(p1, p2)
-        return view.build_embed(), view, None
-    if game_key == "dice":
-        view = HighLowDiceView(p1, p2)
-        return view.build_embed(), view, None
-    if game_key == "numberguess":
-        view = NumberGuessView(p1, p2)
-        return view.build_embed(), view, None
-    return None, None, "Unknown game."
-
 
 class Minigame(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
+    async def cog_load(self):
+        self.bot.loop.create_task(self._init_leaderboard_channel())
+
+    async def _init_leaderboard_channel(self):
+        await self.bot.wait_until_ready()
+        async with _LB_LOCK:
+            channel, target_msg, stats_map = await _load_channel_leaderboard(self.bot)
+            if channel is not None and target_msg is None:
+                try:
+                    await channel.send(content=_render_leaderboard_text(stats_map))
+                except discord.HTTPException:
+                    pass
+
     @commands.command(name="minigame", aliases=["mg", "games"])
     @commands.check(_prefix_minigame_check)
-    async def minigame_prefix(
-        self,
-        ctx: commands.Context,
-        game: str | None = None,
-        *,
-        user: str | None = None,
-    ):
-        """Open a minigame lobby or start a specific minigame (!minigame [game] [user])."""
-        opponent: discord.abc.User | None = None
-        if user:
-            opponent, err = await _resolve_user(self.bot, user, ctx.guild)
-            if err:
-                await ctx.send(embed=make_embed("User Not Found", err, XM_WARNING))
-                return
-
-        if game is None:
-            lobby = MinigameLobbyView(p1=ctx.author, p2=opponent)
-            sent = await ctx.send(embed=lobby.build_embed(), view=lobby)
-            lobby.message = sent
-            return
-
-        game_key = _normalize_game_key(game)
-        if game_key is None:
-            # Allow `!minigame @user` shorthand if first token is a user
-            maybe_user, _ = await _resolve_user(self.bot, game, ctx.guild)
-            if maybe_user is not None:
-                lobby = MinigameLobbyView(p1=ctx.author, p2=maybe_user)
-                sent = await ctx.send(embed=lobby.build_embed(), view=lobby)
-                lobby.message = sent
-                return
-            games_str = ", ".join(f"`{g}`" for g in GAME_KEYS)
-            await ctx.send(
-                embed=make_embed(
-                    "Invalid Minigame",
-                    f"`{game}` is not a valid game.\n**Games:** {games_str}\n"
-                    f"Or run `!minigame` alone to open the lobby.",
-                    XM_WARNING,
-                )
-            )
-            return
-
-        embed, view, err = _build_direct_game(ctx.author, opponent, game_key)
-        if err or embed is None:
-            await ctx.send(embed=make_embed("Cannot Start Game", err or "Unable to start.", XM_WARNING))
-            return
-
-        sent = await ctx.send(embed=embed, view=view)
-        if hasattr(view, "message"):
-            view.message = sent  # type: ignore[attr-defined]
+    async def minigame_prefix(self, ctx: commands.Context):
+        """Open the minigame menu."""
+        _, _, stats_map = await _load_channel_leaderboard(self.bot)
+        lobby = MinigameLobbyView(bot=self.bot, p1=ctx.author, p2=None, stats_cache=stats_map)
+        sent = await ctx.send(embed=lobby.build_embed(), view=lobby)
+        lobby.message = sent
 
     @app_commands.command(
         name="minigame",
-        description="Open a minigame lobby or start a minigame with another player.",
+        description="Open the minigame menu to pick, customize, and play games.",
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.describe(
-        game="Optional game to launch directly (leave blank to open lobby & wait for Player 2)",
-        player="Optional Player 2 to invite/play with",
-    )
-    @app_commands.choices(
-        game=[app_commands.Choice(name=_game_title(g), value=g) for g in GAME_KEYS]
-    )
-    async def minigame_slash(
-        self,
-        interaction: discord.Interaction,
-        game: app_commands.Choice[str] | None = None,
-        player: discord.User | None = None,
-    ):
+    async def minigame_slash(self, interaction: discord.Interaction):
         uid = _get_interaction_user_id(interaction)
         allowed, reason = await _can_use_minigames(self.bot, uid, interaction.guild_id)
         if not allowed:
@@ -2184,42 +2419,43 @@ class Minigame(commands.Cog):
             )
             return
 
-        p2_user: discord.abc.User | None = player
-        if player is not None and interaction.guild is not None:
-            member = interaction.guild.get_member(player.id)
-            if member is not None:
-                p2_user = member
+        _, _, stats_map = await _load_channel_leaderboard(self.bot)
+        lobby = MinigameLobbyView(bot=self.bot, p1=interaction.user, p2=None, stats_cache=stats_map)
+        await interaction.response.send_message(embed=lobby.build_embed(), view=lobby)
+        lobby.message = await interaction.original_response()
 
-        if game is None:
-            lobby = MinigameLobbyView(p1=interaction.user, p2=p2_user)
-            await interaction.response.send_message(embed=lobby.build_embed(), view=lobby)
-            lobby.message = await interaction.original_response()
-            return
-
-        embed, view, err = _build_direct_game(interaction.user, p2_user, game.value)
-        if err or embed is None:
-            await interaction.response.send_message(
-                embed=make_embed("Cannot Start Game", err or "Unable to start.", XM_WARNING),
-                ephemeral=True,
+    @commands.command(name="leaderboard", aliases=["lb", "elo"])
+    @commands.check(_prefix_minigame_check)
+    async def leaderboard_prefix(self, ctx: commands.Context):
+        """Display the live server Elo leaderboard cached in the leaderboard channel."""
+        _, _, stats_map = await _load_channel_leaderboard(self.bot)
+        await ctx.send(
+            embed=make_embed(
+                "🏆 Minigame Elo Leaderboard",
+                _render_leaderboard_text(stats_map),
+                XM_PRIMARY,
             )
-            return
+        )
 
-        await interaction.response.send_message(embed=embed, view=view)
-        if hasattr(view, "message"):
-            view.message = await interaction.original_response()  # type: ignore[attr-defined]
+    @app_commands.command(
+        name="leaderboard",
+        description="View the live minigame Elo leaderboard.",
+    )
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def leaderboard_slash(self, interaction: discord.Interaction):
+        _, _, stats_map = await _load_channel_leaderboard(self.bot)
+        await interaction.response.send_message(
+            embed=make_embed(
+                "🏆 Minigame Elo Leaderboard",
+                _render_leaderboard_text(stats_map),
+                XM_PRIMARY,
+            )
+        )
 
     @minigame_prefix.error
     async def minigame_prefix_error(self, ctx: commands.Context, error):
         if isinstance(error, commands.CheckFailure):
-            return
-        if isinstance(error, commands.BadArgument):
-            await ctx.send(
-                embed=make_embed(
-                    "Invalid Input",
-                    "**Usage:** `!minigame` or `!minigame [game] [user]`",
-                    XM_WARNING,
-                )
-            )
             return
         raise error
 
