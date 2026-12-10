@@ -57,6 +57,21 @@ def _parse_hex_color(raw: str | None) -> tuple[bool, discord.Color, str]:
     return True, discord.Color(color_int), f"#{cleaned.upper()}"
 
 
+def _resolve_bot_author_defaults(
+    bot: commands.Client | None,
+    guild: discord.Guild | None,
+) -> tuple[str | None, str | None]:
+    """Return (bot_name, bot_avatar_url) for empty author fields."""
+    if bot is None or bot.user is None:
+        return None, None
+
+    member = guild.me if (guild is not None and guild.me is not None) else None
+    name = getattr(member, "display_name", None) or bot.user.display_name or bot.user.name
+    avatar_asset = getattr(member, "display_avatar", None) or bot.user.display_avatar
+    avatar_url = avatar_asset.url if avatar_asset is not None else None
+    return name, avatar_url
+
+
 async def _resolve_staff_thread(bot: commands.Bot) -> discord.Thread | discord.abc.Messageable:
     """Resolve the staff list thread inside forum/channel 1579904543905284196."""
     thread = bot.get_channel(STAFF_THREAD_ID)
@@ -170,6 +185,7 @@ class EmbedDraft:
                 bool(self.title and self.title.strip()),
                 bool(self.description and self.description.strip()),
                 bool(self.author_name and self.author_name.strip()),
+                bool(self.author_icon_url and self.author_icon_url.strip()),
                 bool(self.footer_text and self.footer_text.strip()),
                 bool(self.thumbnail_url),
                 bool(self.image_url),
@@ -178,7 +194,12 @@ class EmbedDraft:
             ]
         )
 
-    def to_discord_embed(self) -> discord.Embed:
+    def to_discord_embed(
+        self,
+        *,
+        bot: discord.Client | None = None,
+        guild: discord.Guild | None = None,
+    ) -> discord.Embed:
         emb = discord.Embed(
             title=self.title if self.title else None,
             url=self.title_url if (self.title and self.title_url) else None,
@@ -186,12 +207,20 @@ class EmbedDraft:
             color=self.color,
             timestamp=datetime.now(timezone.utc) if self.timestamp else None,
         )
-        if self.author_name:
+
+        default_name, default_icon = _resolve_bot_author_defaults(bot, guild)
+        resolved_author_name = (self.author_name.strip() if self.author_name else None) or default_name
+        resolved_author_icon = (
+            self.author_icon_url.strip() if self.author_icon_url else None
+        ) or default_icon
+
+        if resolved_author_name or resolved_author_icon:
             emb.set_author(
-                name=self.author_name,
+                name=resolved_author_name or "\u200b",
                 url=self.author_url or None,
-                icon_url=self.author_icon_url or None,
+                icon_url=resolved_author_icon or None,
             )
+
         if self.thumbnail_url:
             emb.set_thumbnail(url=self.thumbnail_url)
         if self.image_url:
@@ -205,7 +234,12 @@ class EmbedDraft:
             emb.add_field(name=name, value=value, inline=inline)
         return emb
 
-    def build_panel_embeds(self, guild: discord.Guild | None) -> list[discord.Embed]:
+    def build_panel_embeds(
+        self,
+        guild: discord.Guild | None,
+        *,
+        bot: discord.Client | None = None,
+    ) -> list[discord.Embed]:
         """Return [status_panel_embed, live_preview_embed]."""
         target_label = "*Not selected*"
         if self.target_channel_id:
@@ -217,7 +251,7 @@ class EmbedDraft:
             description=(
                 "Customize your blank embed using the controls below, choose a target channel, "
                 "and click **Send Embed** at the bottom.\n\n"
-                "• **Title & Author:** Title, title link, and author header\n"
+                "• **Title & Author:** Title, title link, and author header (defaults to bot name & avatar if blank)\n"
                 "• **Body & Media:** Description, hex color, thumbnail & image URLs\n"
                 "• **Footer & Time:** Footer text/icon & UTC timestamp toggle\n"
                 "• **Fields:** Add up to 25 inline or stacked fields"
@@ -230,7 +264,7 @@ class EmbedDraft:
         panel.add_field(name="Fields Count", value=f"`{len(self.fields)}/25`", inline=True)
         panel.set_footer(text="X Management • Live Embed Builder")
 
-        preview = self.to_discord_embed()
+        preview = self.to_discord_embed(bot=bot, guild=guild)
         if not self.has_any_content():
             preview.description = "*Blank Embed Preview — use the buttons below to add content.*"
 
@@ -255,8 +289,8 @@ class TitleAuthorModal(discord.ui.Modal, title="Title & Author Settings"):
         max_length=500,
     )
     author_name_input = discord.ui.TextInput(
-        label="Author Name",
-        placeholder="Leave blank to clear author",
+        label="Author Name (blank = bot name)",
+        placeholder="Leave blank to use bot name",
         required=False,
         max_length=256,
     )
@@ -267,8 +301,8 @@ class TitleAuthorModal(discord.ui.Modal, title="Title & Author Settings"):
         max_length=500,
     )
     author_icon_input = discord.ui.TextInput(
-        label="Author Icon URL (optional)",
-        placeholder="https://.../icon.png",
+        label="Author Icon URL (blank = bot avatar)",
+        placeholder="Leave blank to use bot profile picture",
         required=False,
         max_length=500,
     )
@@ -572,10 +606,16 @@ class TargetChannelSelect(discord.ui.Select):
 class EmbedBuilderView(discord.ui.View):
     """Discohook-style interactive embed builder panel."""
 
-    def __init__(self, author_id: int, guild: discord.Guild | None):
+    def __init__(
+        self,
+        author_id: int,
+        guild: discord.Guild | None,
+        bot: discord.Client | None = None,
+    ):
         super().__init__(timeout=300)
         self.author_id = author_id
         self.guild = guild
+        self.bot = bot
         self.draft = EmbedDraft()
         self._rebuild_items()
 
@@ -686,7 +726,9 @@ class EmbedBuilderView(discord.ui.View):
 
     async def refresh_message(self, interaction: discord.Interaction) -> None:
         self._rebuild_items()
-        embeds = self.draft.build_panel_embeds(interaction.guild or self.guild)
+        active_guild = interaction.guild or self.guild
+        active_bot = interaction.client or self.bot
+        embeds = self.draft.build_panel_embeds(active_guild, bot=active_bot)
         if interaction.response.is_done():
             await interaction.edit_original_response(embeds=embeds, view=self)
         else:
@@ -739,10 +781,11 @@ class EmbedBuilderView(discord.ui.View):
             return
 
         guild = interaction.guild or self.guild
+        bot_client = interaction.client or self.bot
         channel: Any = guild.get_channel(self.draft.target_channel_id) if guild else None
         if channel is None:
             try:
-                channel = await interaction.client.fetch_channel(self.draft.target_channel_id)
+                channel = await bot_client.fetch_channel(self.draft.target_channel_id)
             except Exception:
                 channel = None
 
@@ -763,7 +806,7 @@ class EmbedBuilderView(discord.ui.View):
             except Exception:
                 pass
 
-        outbound_embed = self.draft.to_discord_embed()
+        outbound_embed = self.draft.to_discord_embed(bot=bot_client, guild=guild)
         try:
             await channel.send(embed=outbound_embed)
         except Exception as exc:
@@ -818,8 +861,8 @@ class EmbedBuilderCog(commands.Cog):
                 await send_response(embed=emb)
             return
 
-        view = EmbedBuilderView(author_id=user_id, guild=guild)  # type: ignore[arg-type]
-        embeds = view.draft.build_panel_embeds(guild)
+        view = EmbedBuilderView(author_id=user_id, guild=guild, bot=self.bot)  # type: ignore[arg-type]
+        embeds = view.draft.build_panel_embeds(guild, bot=self.bot)
         if ephemeral:
             await send_response(embeds=embeds, view=view, ephemeral=True)
         else:
