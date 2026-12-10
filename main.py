@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import time
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -30,13 +31,31 @@ ALL_CONTEXTS = app_commands.AppCommandContext(
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
+intents.bans = True
+intents.invites = True
+intents.voice_states = True
+intents.guilds = True
+intents.guild_scheduled_events = True
+intents.emojis_and_stickers = True
+intents.webhooks = True
+intents.integrations = True
+
+# Short-lived TTL cache for server authorization reads (seconds)
+_SERVER_AUTH_CACHE_TTL = 15.0
+_SERVER_AUTH_CACHE: dict[str, tuple[float, list[int]]] = {}
+
+
+def _invalidate_server_cache() -> None:
+    _SERVER_AUTH_CACHE.clear()
 
 
 def _get_interaction_user_id(interaction: discord.Interaction) -> int | None:
     if interaction.user is not None:
         return interaction.user.id
     if interaction.data and "user" in interaction.data:
-        return interaction.data["user"].get("id")
+        raw_uid = interaction.data["user"].get("id")
+        if raw_uid is not None:
+            return int(raw_uid)
     return None
 
 
@@ -80,6 +99,29 @@ def _is_moderation_prefix_context(ctx: commands.Context) -> bool:
     return invoked in {"modhelp", "mhelp", "modguide"}
 
 
+def _is_logs_app_command(cmd: app_commands.Command | app_commands.ContextMenu | None) -> bool:
+    if cmd is None:
+        return False
+    if cmd.name == "log":
+        return True
+    binding = getattr(cmd, "binding", None)
+    if binding is not None and type(binding).__name__ == "Logs":
+        return True
+    module_name = getattr(cmd, "module", None) or ""
+    return module_name.split(".")[0] == "logs"
+
+
+def _is_logs_prefix_context(ctx: commands.Context) -> bool:
+    if ctx.cog is not None and type(ctx.cog).__name__ == "Logs":
+        return True
+    if ctx.command is not None:
+        cmd_module = (ctx.command.module or "").split(".")[0]
+        if cmd_module == "logs":
+            return True
+    invoked = (ctx.invoked_with or "").lower()
+    return invoked == "log"
+
+
 def make_embed(
     title: str,
     description: str,
@@ -100,7 +142,7 @@ def make_embed(
 
 
 # ---------------------------------------------------------------------------
-# Shared Thread Resolver
+# Shared Thread Resolver (Supports ForumChannel, TextChannel, Active & Archived)
 # ---------------------------------------------------------------------------
 
 async def _resolve_thread(target_bot: commands.Bot, thread_id: int) -> discord.Thread | discord.abc.Messageable:
@@ -109,31 +151,68 @@ async def _resolve_thread(target_bot: commands.Bot, thread_id: int) -> discord.T
     if thread is None:
         try:
             thread = await target_bot.fetch_channel(thread_id)
-        except discord.NotFound:
-            parent = target_bot.get_channel(REGISTRY_CHANNEL_ID) or await target_bot.fetch_channel(REGISTRY_CHANNEL_ID)
-            if isinstance(parent, discord.TextChannel):
-                async for archived in parent.archived_threads(limit=50):
-                    if archived.id == thread_id:
-                        thread = archived
-                        break
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            thread = None
+
+    if thread is None:
+        parent = target_bot.get_channel(REGISTRY_CHANNEL_ID)
+        if parent is None:
+            try:
+                parent = await target_bot.fetch_channel(REGISTRY_CHANNEL_ID)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                parent = None
+
+        if isinstance(parent, discord.ForumChannel):
+            for active in parent.threads:
+                if active.id == thread_id:
+                    thread = active
+                    break
+            if thread is None:
+                try:
+                    archived_res = await parent.archived_threads(limit=50)
+                    for ch in getattr(archived_res, "threads", archived_res):
+                        if ch.id == thread_id:
+                            thread = ch
+                            break
+                except Exception:
+                    pass
+        elif isinstance(parent, discord.TextChannel):
+            for active in parent.threads:
+                if active.id == thread_id:
+                    thread = active
+                    break
+            if thread is None:
+                try:
+                    async for archived in parent.archived_threads(limit=50):
+                        if archived.id == thread_id:
+                            thread = archived
+                            break
+                except Exception:
+                    pass
+
     if thread is None:
         raise RuntimeError(
             f"Unable to locate Thread `{thread_id}` inside Channel `{REGISTRY_CHANNEL_ID}`."
         )
+
     if isinstance(thread, discord.Thread) and thread.archived:
-        await thread.edit(archived=False)
+        try:
+            await thread.edit(archived=False)
+        except Exception as e:
+            print(f"[THREAD UNARCHIVE WARNING] Could not unarchive thread {thread_id}: {e}")
+
     return thread
 
 
 # ---------------------------------------------------------------------------
-# Stateless Thread-Based Server Authorization Storage (Thread 1580290887727063192)
+# Thread-Based Server Authorization Storage (Thread 1580290887727063192)
 # ---------------------------------------------------------------------------
 
 def _parse_server_ids_from_text(content: str) -> list[int]:
     """Extract unique 17-20 digit Discord snowflake IDs while preserving order."""
     seen: set[int] = set()
     ordered: list[int] = []
-    for match in re.findall(r"\b\d{17,20}\b", content):
+    for match in re.findall(r"\b\d{17,20}\b", content or ""):
         sid = int(match)
         if sid not in seen:
             seen.add(sid)
@@ -149,27 +228,40 @@ def _format_server_registry_payload(server_ids: list[int]) -> str:
     return f"{header}```\n{lines}\n```"
 
 
-async def fetch_approved_servers(target_bot: commands.Bot) -> tuple[list[int], discord.Message | None]:
-    """Read the live list of approved server IDs directly from the server registry thread."""
+async def fetch_approved_servers(
+    target_bot: commands.Bot,
+    *,
+    force_refresh: bool = False,
+) -> tuple[list[int], discord.Message | None]:
+    """Read approved server IDs from the server registry thread with short-lived caching."""
+    now = time.monotonic()
+    cached = _SERVER_AUTH_CACHE.get("approved_servers")
+    if not force_refresh and cached is not None and (now - cached[0]) < _SERVER_AUTH_CACHE_TTL:
+        return list(cached[1]), None
+
     thread = await _resolve_thread(target_bot, SERVER_REGISTRY_THREAD_ID)
     bot_id = target_bot.user.id if target_bot.user else None
 
     registry_msg: discord.Message | None = None
     async for msg in thread.history(limit=50, oldest_first=False):
-        if bot_id and msg.author.id == bot_id and "AUTHORIZED SERVER REGISTRY" in msg.content:
+        if bot_id and msg.author.id == bot_id and "AUTHORIZED SERVER REGISTRY" in (msg.content or ""):
             registry_msg = msg
             break
 
     if registry_msg is not None:
-        return _parse_server_ids_from_text(registry_msg.content), registry_msg
+        ids = _parse_server_ids_from_text(registry_msg.content)
+        _SERVER_AUTH_CACHE["approved_servers"] = (now, list(ids))
+        return ids, registry_msg
 
     collected: list[int] = []
     seen: set[int] = set()
     async for msg in thread.history(limit=100, oldest_first=True):
-        for sid in _parse_server_ids_from_text(msg.content):
+        for sid in _parse_server_ids_from_text(msg.content or ""):
             if sid not in seen:
                 seen.add(sid)
                 collected.append(sid)
+
+    _SERVER_AUTH_CACHE["approved_servers"] = (now, list(collected))
     return collected, None
 
 
@@ -184,7 +276,7 @@ async def is_server_approved(target_bot: commands.Bot, guild_id: int) -> bool:
 
 async def add_approved_server(target_bot: commands.Bot, server_id: int) -> tuple[bool, list[int]]:
     thread = await _resolve_thread(target_bot, SERVER_REGISTRY_THREAD_ID)
-    approved_ids, registry_msg = await fetch_approved_servers(target_bot)
+    approved_ids, registry_msg = await fetch_approved_servers(target_bot, force_refresh=True)
 
     if server_id in approved_ids:
         return False, approved_ids
@@ -197,12 +289,14 @@ async def add_approved_server(target_bot: commands.Bot, server_id: int) -> tuple
     else:
         await thread.send(payload)
 
+    _invalidate_server_cache()
+    _SERVER_AUTH_CACHE["approved_servers"] = (time.monotonic(), list(approved_ids))
     return True, approved_ids
 
 
 async def remove_approved_server(target_bot: commands.Bot, server_id: int) -> tuple[bool, list[int]]:
     thread = await _resolve_thread(target_bot, SERVER_REGISTRY_THREAD_ID)
-    approved_ids, registry_msg = await fetch_approved_servers(target_bot)
+    approved_ids, registry_msg = await fetch_approved_servers(target_bot, force_refresh=True)
 
     if server_id not in approved_ids:
         return False, approved_ids
@@ -215,6 +309,8 @@ async def remove_approved_server(target_bot: commands.Bot, server_id: int) -> tu
     else:
         await thread.send(payload)
 
+    _invalidate_server_cache()
+    _SERVER_AUTH_CACHE["approved_servers"] = (time.monotonic(), list(approved_ids))
     return True, approved_ids
 
 
@@ -241,7 +337,7 @@ def _parse_module_states_from_text(content: str) -> dict[str, str]:
     Returns {module_filename_stem: normalized_state}.
     """
     states: dict[str, str] = {}
-    for line in content.splitlines():
+    for line in (content or "").splitlines():
         cleaned = line.strip().strip("`")
         if "-" not in cleaned:
             continue
@@ -249,7 +345,6 @@ def _parse_module_states_from_text(content: str) -> dict[str, str]:
         mod_key = _normalize_module_key(left)
         state_val = right.strip().lower()
         if mod_key and state_val in VALID_MODULE_STATES:
-            # Normalize "unlocked" to "enabled"
             states[mod_key] = "enabled" if state_val == "unlocked" else state_val
     return states
 
@@ -274,17 +369,16 @@ async def fetch_module_states(target_bot: commands.Bot) -> tuple[dict[str, str],
 
     registry_msg: discord.Message | None = None
     async for msg in thread.history(limit=50, oldest_first=False):
-        if bot_id and msg.author.id == bot_id and "MODULE STATE REGISTRY" in msg.content:
+        if bot_id and msg.author.id == bot_id and "MODULE STATE REGISTRY" in (msg.content or ""):
             registry_msg = msg
             break
 
     if registry_msg is not None:
         return _parse_module_states_from_text(registry_msg.content), registry_msg
 
-    # Fallback: merge any manual "Module - State" lines posted in the thread
     merged: dict[str, str] = {}
     async for msg in thread.history(limit=100, oldest_first=True):
-        merged.update(_parse_module_states_from_text(msg.content))
+        merged.update(_parse_module_states_from_text(msg.content or ""))
     return merged, None
 
 
@@ -417,8 +511,8 @@ class ModularBot(commands.Bot):
                 )
             return False
 
-        # Delegate moderation commands and /modhelp to the Moderation cog's staff check
-        if _is_moderation_app_command(interaction.command):
+        # Delegate moderation and log commands to their own cog permission checks
+        if _is_moderation_app_command(interaction.command) or _is_logs_app_command(interaction.command):
             return True
 
         if not interaction.response.is_done():
@@ -466,8 +560,8 @@ async def global_prefix_check(ctx: commands.Context) -> bool:
         )
         return False
 
-    # Delegate moderation commands and !modhelp to the Moderation cog's staff check
-    if _is_moderation_prefix_context(ctx):
+    # Delegate moderation and log commands to their own cog permission checks
+    if _is_moderation_prefix_context(ctx) or _is_logs_prefix_context(ctx):
         return True
 
     return False
@@ -505,7 +599,6 @@ async def sync_and_load_modules(target_bot: ModularBot, sync: bool = False) -> N
 
     registry_changed = False
 
-    # Remove stale entries for deleted files
     for stale_key in list(states.keys()):
         if stale_key not in available:
             del states[stale_key]
@@ -570,7 +663,6 @@ async def build_modules_embed() -> discord.Embed:
     except Exception:
         states, registry_msg = {}, None
 
-    # Ensure any newly dropped module file is registered in the thread immediately
     updated = False
     for mod_name in available:
         if mod_name not in states:
@@ -871,6 +963,13 @@ async def on_ready():
     print(f"[X MANAGEMENT | READY] Online as {bot.user} (ID: {bot.user.id})")
 
 
+@bot.event
+async def on_guild_join(guild: discord.Guild):
+    approved = await is_server_approved(bot, guild.id)
+    if not approved and guild.id != bot.user.id:
+        print(f"[X MANAGEMENT | UNAPPROVED GUILD] Joined {guild.name} ({guild.id}) — not in approved server registry.")
+
+
 # ---------------------------------------------------------------------------
 # Server Authorization Commands (! and / variants)
 # ---------------------------------------------------------------------------
@@ -962,6 +1061,36 @@ async def _handle_deny_server(raw_server_id: str) -> discord.Embed:
     )
 
 
+async def _handle_list_servers() -> discord.Embed:
+    try:
+        approved_ids, _ = await fetch_approved_servers(bot, force_refresh=True)
+    except Exception as e:
+        return make_embed(
+            "Registry Error",
+            f"Unable to read the authorization registry thread:\n```py\n{e}\n```",
+            XM_ERROR,
+        )
+
+    if not approved_ids:
+        desc = "*No servers are currently authorized.*"
+    else:
+        lines = []
+        for sid in approved_ids:
+            g = bot.get_guild(sid)
+            lines.append(f"• **{g.name}** (`{sid}`)" if g else f"• `{sid}`")
+        desc = "\n".join(lines)
+
+    return make_embed(
+        "X Management • Authorized Servers",
+        desc,
+        XM_PRIMARY,
+        fields=[
+            ("Registry Thread", f"<#{SERVER_REGISTRY_THREAD_ID}>", True),
+            ("Total Count", f"`{len(approved_ids)}`", True),
+        ],
+    )
+
+
 @bot.command(name="approveserver")
 @commands.check(_owner_only_predicate)
 async def approve_server_prefix(ctx: commands.Context, serverid: str | None = None):
@@ -1032,8 +1161,34 @@ async def deny_server_slash(interaction: discord.Interaction, serverid: str):
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
+@bot.command(name="approvedservers")
+@commands.check(_owner_only_predicate)
+async def approved_servers_prefix(ctx: commands.Context):
+    """List authorized server IDs from the registry thread (owner only)."""
+    embed = await _handle_list_servers()
+    await ctx.send(embed=embed)
+
+
+@bot.tree.command(name="approvedservers", description="List authorized servers under X Management (Owner Only).")
+async def approved_servers_slash(interaction: discord.Interaction):
+    if not _is_owner_id(_get_interaction_user_id(interaction)):
+        await interaction.response.send_message(
+            embed=make_embed(
+                "Access Denied",
+                f"This command is restricted to `{OWNER_ID}`.",
+                XM_ERROR,
+            ),
+            ephemeral=True,
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+    embed = await _handle_list_servers()
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+
 @approve_server_prefix.error
 @deny_server_prefix.error
+@approved_servers_prefix.error
 async def server_auth_prefix_error(ctx: commands.Context, error):
     if isinstance(error, commands.CheckFailure):
         await ctx.send(
