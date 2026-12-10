@@ -16,7 +16,8 @@ STAFF_FORUM_CHANNEL_ID = 1579904543905284196
 STAFF_THREAD_ID = 1579906177527980124
 
 LOGS_PER_PAGE = 5
-MAX_SCAN_MESSAGES = 300
+DEFAULT_SCAN_LIMIT = 750
+DEEP_SCAN_LIMIT = 10000
 
 XM_RED = getattr(xm, "XM_PRIMARY", discord.Color.from_rgb(200, 25, 35))
 XM_RED_DARK = getattr(xm, "XM_ERROR", discord.Color.from_rgb(136, 18, 24))
@@ -81,11 +82,22 @@ class LogEntryRecord:
     log_type: str
     title: str
     summary: str
+    raw_text: str
     user_ids: set[int]
     guild_id: int | None
     is_dangerous: bool
     timestamp_text: str
     jump_url: str | None = None
+    matched_patterns: list[str] | None = None
+
+
+def _get_owner_uid() -> int:
+    val = getattr(xm, "OWNER_ID", 1192929013669298319)
+    return int(val)
+
+
+def _is_bot_owner(user_id: int | None) -> bool:
+    return user_id is not None and user_id == _get_owner_uid()
 
 
 def _extract_snowflakes(text: str) -> list[int]:
@@ -127,6 +139,40 @@ def _format_channel(channel: Any) -> str:
     if mention:
         return f"{mention} (`{name}` • `{cid}`)"
     return f"`{name}` (`{cid}`)"
+
+
+def _parse_keyword_patterns(raw_keywords: str | None) -> list[tuple[str, re.Pattern[str]]]:
+    """
+    Parse comma- or pipe-separated keywords/patterns into compiled case-insensitive matchers.
+    Supports plain keywords/phrases as well as explicit `re:...` regex patterns.
+    """
+    if not raw_keywords or not raw_keywords.strip():
+        return []
+    tokens = [t.strip() for t in re.split(r"[,|]", raw_keywords) if t.strip()]
+    compiled: list[tuple[str, re.Pattern[str]]] = []
+    for tok in tokens:
+        if tok.lower().startswith("re:"):
+            expr = tok[3:].strip()
+            try:
+                compiled.append((tok, re.compile(expr, re.IGNORECASE | re.DOTALL)))
+            except re.error:
+                compiled.append((tok, re.compile(re.escape(tok), re.IGNORECASE)))
+        else:
+            compiled.append((tok, re.compile(re.escape(tok), re.IGNORECASE)))
+    return compiled
+
+
+def _recognize_patterns(text: str, patterns: list[tuple[str, re.Pattern[str]]]) -> list[str]:
+    if not patterns:
+        return []
+    hits: list[str] = []
+    for label, regex in patterns:
+        found = regex.findall(text or "")
+        if found:
+            sample = found[0] if isinstance(found[0], str) else str(found[0])
+            sample_clean = _truncate(sample.replace("\n", " "), 40)
+            hits.append(f"`{label}` → `{sample_clean}`")
+    return hits
 
 
 async def _resolve_log_destination(bot: commands.Bot) -> discord.abc.Messageable:
@@ -171,30 +217,19 @@ async def _resolve_staff_thread(bot: commands.Bot) -> discord.Thread | discord.a
 
 
 async def fetch_staff_user_ids(bot: commands.Bot) -> set[int]:
-    """
-    Read the live staff list from forum 1579904543905284196 -> thread 1579906177527980124.
-    Matches the Staff Access Cache layout (High Admins, Moderators, etc.) shown in the screenshot.
-    """
-    staff_ids: set[int] = set()
-    owner_id = getattr(xm, "OWNER_ID", None)
-    if isinstance(owner_id, int):
-        staff_ids.add(owner_id)
+    """Read live staff IDs from forum 1579904543905284196 -> thread 1579906177527980124."""
+    staff_ids: set[int] = {_get_owner_uid()}
 
     thread = await _resolve_staff_thread(bot)
-    bot_id = bot.user.id if bot.user else None
-
     cache_messages: list[discord.Message] = []
-    fallback_messages: list[discord.Message] = []
+    all_messages: list[discord.Message] = []
 
     async for msg in thread.history(limit=50, oldest_first=False):
+        all_messages.append(msg)
         if "STAFF ACCESS CACHE" in (msg.content or "").upper():
             cache_messages.append(msg)
-        if not bot_id or msg.author.id != bot_id:
-            fallback_messages.append(msg)
-        else:
-            fallback_messages.append(msg)
 
-    targets = cache_messages if cache_messages else fallback_messages
+    targets = cache_messages if cache_messages else all_messages
     for msg in targets:
         for uid in _extract_snowflakes(msg.content or ""):
             staff_ids.add(uid)
@@ -212,8 +247,7 @@ async def fetch_staff_user_ids(bot: commands.Bot) -> set[int]:
 async def is_staff_member(bot: commands.Bot, user_id: int | None) -> bool:
     if user_id is None:
         return False
-    owner_id = getattr(xm, "OWNER_ID", None)
-    if isinstance(owner_id, int) and user_id == owner_id:
+    if _is_bot_owner(user_id):
         return True
     try:
         staff_ids = await fetch_staff_user_ids(bot)
@@ -229,9 +263,16 @@ def _xm_log_embed(
     fields: list[tuple[str, str, bool]] | None = None,
     *,
     dangerous: bool = False,
+    warning: bool = False,
     footer_note: str | None = None,
 ) -> discord.Embed:
-    color = XM_RED_DARK if dangerous else XM_RED
+    if dangerous:
+        color = XM_RED_DARK
+    elif warning:
+        color = XM_RED_WARN
+    else:
+        color = XM_RED
+
     embed = discord.Embed(
         title=title,
         description=description,
@@ -255,12 +296,14 @@ class LogPaginationView(discord.ui.View):
         requester_id: int,
         header_title: str,
         filter_label: str,
+        scan_scope_label: str,
     ):
         super().__init__(timeout=180)
         self.entries = entries
         self.requester_id = requester_id
         self.header_title = header_title
         self.filter_label = filter_label
+        self.scan_scope_label = scan_scope_label
         self.page = 0
         self.total_pages = max(1, (len(entries) + LOGS_PER_PAGE - 1) // LOGS_PER_PAGE)
         self._sync_buttons()
@@ -278,6 +321,10 @@ class LogPaginationView(discord.ui.View):
             return _xm_log_embed(
                 self.header_title,
                 f"No matching logs found in <#{LOG_CHANNEL_ID}> for **{self.filter_label}**.",
+                fields=[
+                    ("Scan Scope", self.scan_scope_label, True),
+                    ("Total Matches", "`0`", True),
+                ],
                 footer_note=f"Page {self.page + 1}/{self.total_pages} • 0 Matches",
             )
 
@@ -285,9 +332,12 @@ class LogPaginationView(discord.ui.View):
         for idx, item in enumerate(slice_entries, start=start + 1):
             danger_tag = " `DANGEROUS`" if item.is_dangerous else ""
             jump_part = f" • [Jump]({item.jump_url})" if item.jump_url else ""
+            pattern_line = ""
+            if item.matched_patterns:
+                pattern_line = f"\n🔎 **Pattern Matches:** {', '.join(item.matched_patterns)}"
             lines.append(
                 f"**{idx}. {item.title}**{danger_tag} • {item.timestamp_text}{jump_part}\n"
-                f"{_truncate(item.summary, 260)}"
+                f"{_truncate(item.summary, 240)}{pattern_line}"
             )
 
         return _xm_log_embed(
@@ -295,6 +345,7 @@ class LogPaginationView(discord.ui.View):
             "\n\n".join(lines),
             fields=[
                 ("Active Filter", self.filter_label, True),
+                ("Scan Scope", self.scan_scope_label, True),
                 ("Showing", f"`{start + 1}–{min(end, len(self.entries))}` of `{len(self.entries)}`", True),
             ],
             dangerous=any(x.is_dangerous for x in slice_entries),
@@ -337,7 +388,7 @@ class Logs(commands.Cog):
         self.bot = bot
 
     # -----------------------------------------------------------------------
-    # Write Path: Always send directly to LOG_CHANNEL_ID (no caching)
+    # Write Path: Always send directly to LOG_CHANNEL_ID (never cached)
     # -----------------------------------------------------------------------
 
     async def _dispatch_log(
@@ -395,7 +446,7 @@ class Logs(commands.Cog):
         return None
 
     # -----------------------------------------------------------------------
-    # Read Path: Read directly from LOG_CHANNEL_ID on demand
+    # Read Path: Read directly from LOG_CHANNEL_ID on demand (never cached)
     # -----------------------------------------------------------------------
 
     def _parse_message_to_record(self, msg: discord.Message) -> LogEntryRecord | None:
@@ -410,9 +461,13 @@ class Logs(commands.Cog):
         is_dangerous = emb.color == XM_RED_DARK
         guild_id: int | None = None
         user_ids: set[int] = set()
+        raw_chunks: list[str] = [clean_title, desc]
 
         for field in emb.fields:
+            f_name = field.name or ""
             f_val = field.value or ""
+            raw_chunks.append(f"{f_name}: {f_val}")
+
             m_type = re.search(r"Type:\s*([a-z0-9_]+)", f_val)
             if m_type:
                 log_type = m_type.group(1)
@@ -449,6 +504,7 @@ class Logs(commands.Cog):
             log_type=log_type,
             title=clean_title,
             summary=" | ".join(b for b in summary_bits if b),
+            raw_text="\n".join(raw_chunks),
             user_ids=user_ids,
             guild_id=guild_id,
             is_dangerous=is_dangerous,
@@ -463,12 +519,15 @@ class Logs(commands.Cog):
         user: discord.abc.User | None = None,
         dangerous: bool = False,
         guild_id: int | None = None,
+        scan_limit: int = DEFAULT_SCAN_LIMIT,
+        keywords: str | None = None,
     ) -> list[LogEntryRecord]:
         """Fetch and filter log entries straight from LOG_CHANNEL_ID without caching."""
         dest = await _resolve_log_destination(self.bot)
+        compiled_patterns = _parse_keyword_patterns(keywords)
         records: list[LogEntryRecord] = []
 
-        async for msg in dest.history(limit=MAX_SCAN_MESSAGES, oldest_first=False):
+        async for msg in dest.history(limit=scan_limit, oldest_first=False):
             rec = self._parse_message_to_record(msg)
             if rec is None:
                 continue
@@ -480,12 +539,17 @@ class Logs(commands.Cog):
                 continue
             if dangerous and not rec.is_dangerous:
                 continue
+            if compiled_patterns:
+                hits = _recognize_password_or_pattern(rec.raw_text, compiled_patterns) if False else _recognize_patterns(rec.raw_text, compiled_patterns)
+                if not hits:
+                    continue
+                rec.matched_patterns = hits
             records.append(rec)
 
         return records
 
     # -----------------------------------------------------------------------
-    # /log and !log Commands (Staff-Only)
+    # /log and !log Commands (Staff-Only; Deep History & Pattern Search Owner-Only)
     # -----------------------------------------------------------------------
 
     async def _run_log_query(
@@ -496,18 +560,68 @@ class Logs(commands.Cog):
         log_type: str | None,
         user: discord.abc.User | None,
         dangerous: bool,
-    ) -> tuple[discord.Embed, LogPaginationView | None]:
+        deep_history: bool = False,
+        keywords: str | None = None,
+    ) -> tuple[list[discord.Embed], LogPaginationView | None]:
+        is_owner = _is_bot_owner(requester_id)
+
+        # Restrict deep historical scan and keyword/pattern search strictly to OWNER_ID
+        if (deep_history or (keywords and keywords.strip())) and not is_owner:
+            return (
+                [
+                    _xm_log_embed(
+                        "Owner Access Required",
+                        f"Deep historical scans and keyword/pattern searches are restricted exclusively to `{_get_owner_uid()}`.",
+                        dangerous=True,
+                    )
+                ],
+                None,
+            )
+
+        # Require a target user when running keyword pattern recognition on a user's logs
+        if keywords and keywords.strip() and user is None:
+            return (
+                [
+                    _xm_log_embed(
+                        "Target User Required for Pattern Search",
+                        "Specify a target `user` along with `keywords` so the pattern recognizer can scan that user's logs.",
+                        warning=True,
+                    )
+                ],
+                None,
+            )
+
         normalized_type = (log_type or "all").strip().lower()
         valid_keys = {k for _, k in LOG_TYPE_CHOICES}
         if normalized_type not in valid_keys:
             return (
-                _xm_log_embed(
-                    "Invalid Log Type",
-                    f"Unknown log type `{log_type}`. Choose one of: "
-                    + ", ".join(f"`{k}`" for _, k in LOG_TYPE_CHOICES),
-                    dangerous=True,
-                ),
+                [
+                    _xm_log_embed(
+                        "Invalid Log Type",
+                        f"Unknown log type `{log_type}`. Choose one of: "
+                        + ", ".join(f"`{k}`" for _, k in LOG_TYPE_CHOICES),
+                        dangerous=True,
+                    )
+                ],
                 None,
+            )
+
+        scan_limit = DEEP_SCAN_LIMIT if deep_history else DEFAULT_SCAN_LIMIT
+        scan_scope_label = (
+            f"Deep Scan (up to `{scan_limit}` msgs)"
+            if deep_history
+            else f"Standard Menu (up to `{DEFAULT_SCAN_LIMIT}` msgs)"
+        )
+
+        embeds_to_send: list[discord.Embed] = []
+        if deep_history:
+            embeds_to_send.append(
+                _xm_log_embed(
+                    "Deep Historical Scan Warning",
+                    f"⚠️ **Warning:** Deep historical scan enabled (`up to {DEEP_SCAN_LIMIT} messages`). "
+                    "Reading deep history from Discord takes a **long time** and may hit API rate limits.",
+                    warning=True,
+                )
             )
 
         filters: list[str] = []
@@ -517,9 +631,13 @@ class Logs(commands.Cog):
             filters.append(f"User: {user.mention} (`{user.id}`)")
         if dangerous:
             filters.append("Dangerous Actions Only: `True`")
+        if keywords and keywords.strip():
+            filters.append(f"Patterns/Keywords: `{keywords.strip()}`")
         filter_label = " • ".join(filters) if filters else "All Recent Logs"
 
-        if user is not None and normalized_type == "all" and not dangerous:
+        if keywords and keywords.strip() and user is not None:
+            header_title = f"X Management • Pattern Match for {user}"
+        elif user is not None and normalized_type == "all" and not dangerous:
             header_title = f"X Management • Recent Logs for {user}"
         elif dangerous:
             header_title = "X Management • Dangerous Action Logs"
@@ -534,24 +652,28 @@ class Logs(commands.Cog):
                 user=user,
                 dangerous=dangerous,
                 guild_id=guild_id,
+                scan_limit=scan_limit,
+                keywords=keywords,
             )
         except Exception as exc:
-            return (
+            embeds_to_send.append(
                 _xm_log_embed(
                     "Log Channel Read Error",
                     f"Failed to read <#{LOG_CHANNEL_ID}>:\n```py\n{exc}\n```",
                     dangerous=True,
-                ),
-                None,
+                )
             )
+            return embeds_to_send, None
 
         view = LogPaginationView(
             entries=entries,
             requester_id=requester_id,
             header_title=header_title,
             filter_label=filter_label,
+            scan_scope_label=scan_scope_label,
         )
-        return view.build_page_embed(), view
+        embeds_to_send.append(view.build_page_embed())
+        return embeds_to_send, view
 
     @app_commands.command(
         name="log",
@@ -561,6 +683,8 @@ class Logs(commands.Cog):
         type="Filter logs by event type",
         user="Filter logs involving a specific user",
         dangerous="Show only dangerous / high-impact actions",
+        deep_history="Owner only: scan deep history (up to 10,000 messages; takes a long time)",
+        keywords="Owner only: comma-separated keywords or re: patterns to search in the selected user's logs",
     )
     @app_commands.choices(
         type=[app_commands.Choice(name=label, value=val) for label, val in LOG_TYPE_CHOICES]
@@ -571,6 +695,8 @@ class Logs(commands.Cog):
         type: app_commands.Choice[str] | None = None,
         user: discord.User | None = None,
         dangerous: bool = False,
+        deep_history: bool = False,
+        keywords: str | None = None,
     ):
         uid = interaction.user.id if interaction.user else None
         if not await is_staff_member(self.bot, uid):
@@ -586,17 +712,19 @@ class Logs(commands.Cog):
 
         await interaction.response.defer(ephemeral=True)
         chosen_type = type.value if type else None
-        embed, view = await self._run_log_query(
+        embeds, view = await self._run_log_query(
             requester_id=uid,  # type: ignore[arg-type]
             guild_id=interaction.guild_id,
             log_type=chosen_type,
             user=user,
             dangerous=dangerous,
+            deep_history=deep_history,
+            keywords=keywords,
         )
         if view is not None:
-            await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            await interaction.followup.send(embeds=embeds, view=view, ephemeral=True)
         else:
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(embeds=embeds, ephemeral=True)
 
     @commands.command(name="log")
     async def log_prefix(
@@ -605,8 +733,14 @@ class Logs(commands.Cog):
         log_type: str | None = None,
         user: discord.User | None = None,
         dangerous: bool = False,
+        deep_history: bool = False,
+        *,
+        keywords: str | None = None,
     ):
-        """Prefix command: !log [type] [@user|id] [dangerous]"""
+        """
+        Prefix command:
+        !log [type] [@user|id] [dangerous] [deep_history] [keywords...]
+        """
         uid = ctx.author.id if ctx.author else None
         if not await is_staff_member(self.bot, uid):
             await ctx.send(
@@ -619,17 +753,19 @@ class Logs(commands.Cog):
             return
 
         guild_id = ctx.guild.id if ctx.guild else None
-        embed, view = await self._run_log_query(
+        embeds, view = await self._run_log_query(
             requester_id=uid,  # type: ignore[arg-type]
             guild_id=guild_id,
             log_type=log_type,
             user=user,
             dangerous=dangerous,
+            deep_history=deep_history,
+            keywords=keywords,
         )
         if view is not None:
-            await ctx.send(embed=embed, view=view)
+            await ctx.send(embeds=embeds, view=view)
         else:
-            await ctx.send(embed=embed)
+            await ctx.send(embeds=embeds)
 
     # -----------------------------------------------------------------------
     # Message Events (Delete, Bulk Delete, Edit)
@@ -732,7 +868,7 @@ class Logs(commands.Cog):
         )
 
     # -----------------------------------------------------------------------
-    # Member Events (Join, Leave, Roles, Nicknames, Timeouts, Pending)
+    # Member Events (Join, Leave, Roles, Nicknames, Timeouts)
     # -----------------------------------------------------------------------
 
     @commands.Cog.listener()
