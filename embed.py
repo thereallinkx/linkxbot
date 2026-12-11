@@ -18,6 +18,53 @@ XM_RED_DARK = getattr(xm, "XM_ERROR", discord.Color.from_rgb(136, 18, 24))
 XM_RED_WARN = getattr(xm, "XM_WARNING", discord.Color.from_rgb(218, 165, 32))
 XM_SUCCESS = getattr(xm, "XM_SUCCESS", discord.Color.from_rgb(34, 139, 87))
 
+EMOJIS: dict[str, str] = getattr(
+    xm,
+    "EMOJIS",
+    {
+        "logs": "<:Logs:1580711812670816377>",
+        "check": "<:Check:1580711789367136316>",
+        "punishment": "<:Punishment:1580711743846486057>",
+        "bot": "<:Bot:1580711701366710433>",
+        "dev_feature": "<:DeveloperFeature:1580711523779612772>",
+        "moderator": "<:Moderator:1580711496646926336>",
+        "developer": "<:Developer:1580711454590640168>",
+        "info": "<:Information:1580711347300081856>",
+        "internet": "<:Internet:1580711327754625125>",
+        "fire": "<:Fire:1580711296901320744>",
+        "owner": "<:Owner:1580711269105672293>",
+        "book": "<:Book:1580711250889805835>",
+        "vip": "<:VIP:1580711203850813542>",
+        "warning": "<:Warning:1580711137509380117>",
+        "home": "<:Home:1580711118916161636>",
+        "member": "<:Member:1580711100457164830>",
+        "booster": "<:Booster:1580711081641508886>",
+        "money": "<:Money:1580709538867183616>",
+        "admin": "<:Administrator:1580711836913901588>",
+        "mail": "<:Mail:1580949857286488135>",
+        "database": "<:Database:1580949798410789020>",
+        "copy": "<:Copy:1580949760632692947>",
+        "notification": "<:Notification:1580949715132874783>",
+        "yes": "<:Yes:1580714782728913006>",
+        "maybe": "<:Maybe:1580714749467951259>",
+        "no": "<:No:1580714703813091463>",
+        "utility": "<:Utility:1580950270484021428>",
+        "report": "<:Report:1580950238619770950>",
+        "discord": "<:Discord:1580950206642520125>",
+        "inactive": "<:Inactive:1580950146102075522>",
+        "stats": "<:Statistics:1580950093107044412>",
+        "webhook": "<:Webhook:1580950050962673804>",
+        "active": "<:Active:1580950022881677352>",
+        "server": "<:Server:1580949990245933077>",
+        "settings": "<:Settings:1580949920733601842>",
+    },
+)
+
+
+def _btn_emoji(key: str) -> discord.PartialEmoji | None:
+    raw = EMOJIS.get(key)
+    return discord.PartialEmoji.from_str(raw) if raw else None
+
 
 def _get_owner_uid() -> int:
     val = getattr(xm, "OWNER_ID", 1192929013669298319)
@@ -146,8 +193,17 @@ async def is_staff_member(bot: commands.Bot, user_id: int | None) -> bool:
 
 
 def _builder_notice_embed(title: str, description: str, color: discord.Color = XM_RED) -> discord.Embed:
+    if color == XM_SUCCESS:
+        icon = EMOJIS["check"]
+    elif color == XM_RED_WARN:
+        icon = EMOJIS["warning"]
+    elif color == XM_RED_DARK:
+        icon = EMOJIS["no"]
+    else:
+        icon = EMOJIS["info"]
+
     emb = discord.Embed(
-        title=f"X Management • {title}",
+        title=f"{icon} X Management • {title}",
         description=description,
         color=color,
         timestamp=datetime.now(timezone.utc),
@@ -241,32 +297,36 @@ class EmbedDraft:
         bot: discord.Client | None = None,
     ) -> list[discord.Embed]:
         """Return [status_panel_embed, live_preview_embed]."""
-        target_label = "*Not selected*"
+        target_label = f"{EMOJIS['inactive']} *Not selected*"
         if self.target_channel_id:
             ch = guild.get_channel(self.target_channel_id) if guild else None
-            target_label = ch.mention if ch else f"<#{self.target_channel_id}> (`{self.target_channel_id}`)"
+            target_label = (
+                f"{EMOJIS['active']} {ch.mention}"
+                if ch
+                else f"{EMOJIS['active']} <#{self.target_channel_id}> (`{self.target_channel_id}`)"
+            )
 
         panel = discord.Embed(
-            title="X Management • Embed Builder Panel",
+            title=f"{EMOJIS['settings']} X Management • Embed Builder Panel",
             description=(
-                "Customize your blank embed using the controls below, choose a target channel, "
-                "and click **Send Embed** at the bottom.\n\n"
-                "• **Title & Author:** Title, title link, and author header (defaults to bot name & avatar if blank)\n"
-                "• **Body & Media:** Description, hex color, thumbnail & image URLs\n"
-                "• **Footer & Time:** Footer text/icon & UTC timestamp toggle\n"
-                "• **Fields:** Add up to 25 inline or stacked fields"
+                f"{EMOJIS['info']} Customize your blank embed using the controls below, choose a target channel, "
+                f"and click **Send Embed** at the bottom.\n\n"
+                f"{EMOJIS['book']} **Title & Author:** Title, title link, and author header (defaults to bot name & avatar if blank)\n"
+                f"{EMOJIS['dev_feature']} **Body & Media:** Description, hex color, thumbnail & image URLs\n"
+                f"{EMOJIS['notification']} **Footer & Time:** Footer text/icon & UTC timestamp toggle\n"
+                f"{EMOJIS['logs']} **Fields:** Add up to 25 inline or stacked fields"
             ),
             color=XM_RED,
             timestamp=datetime.now(timezone.utc),
         )
-        panel.add_field(name="Target Channel", value=target_label, inline=True)
-        panel.add_field(name="Color", value=f"`{self.color_hex}`", inline=True)
-        panel.add_field(name="Fields Count", value=f"`{len(self.fields)}/25`", inline=True)
+        panel.add_field(name=f"{EMOJIS['server']} Target Channel", value=target_label, inline=True)
+        panel.add_field(name=f"{EMOJIS['dev_feature']} Color", value=f"`{self.color_hex}`", inline=True)
+        panel.add_field(name=f"{EMOJIS['stats']} Fields Count", value=f"`{len(self.fields)}/25`", inline=True)
         panel.set_footer(text="X Management • Live Embed Builder")
 
         preview = self.to_discord_embed(bot=bot, guild=guild)
         if not self.has_any_content():
-            preview.description = "*Blank Embed Preview — use the buttons below to add content.*"
+            preview.description = f"{EMOJIS['info']} *Blank Embed Preview — use the buttons below to add content.*"
 
         return [panel, preview]
 
@@ -325,19 +385,19 @@ class TitleAuthorModal(discord.ui.Modal, title="Title & Author Settings"):
 
         if t_url and not _is_valid_url(t_url):
             await interaction.response.send_message(
-                embed=_builder_notice_embed("Invalid URL", "Title URL must start with `http://` or `https://`.", XM_RED_WARN),
+                embed=_builder_notice_embed("Invalid URL", f"{EMOJIS['internet']} Title URL must start with `http://` or `https://`.", XM_RED_WARN),
                 ephemeral=True,
             )
             return
         if a_url and not _is_valid_url(a_url):
             await interaction.response.send_message(
-                embed=_builder_notice_embed("Invalid URL", "Author URL must start with `http://` or `https://`.", XM_RED_WARN),
+                embed=_builder_notice_embed("Invalid URL", f"{EMOJIS['internet']} Author URL must start with `http://` or `https://`.", XM_RED_WARN),
                 ephemeral=True,
             )
             return
         if a_icon and not _is_valid_url(a_icon):
             await interaction.response.send_message(
-                embed=_builder_notice_embed("Invalid URL", "Author icon URL must start with `http://` or `https://`.", XM_RED_WARN),
+                embed=_builder_notice_embed("Invalid URL", f"{EMOJIS['internet']} Author icon URL must start with `http://` or `https://`.", XM_RED_WARN),
                 ephemeral=True,
             )
             return
@@ -400,13 +460,13 @@ class BodyMediaModal(discord.ui.Modal, title="Body, Color & Media"):
         img = self.image_input.value.strip() or None
         if thumb and not _is_valid_url(thumb):
             await interaction.response.send_message(
-                embed=_builder_notice_embed("Invalid URL", "Thumbnail URL must start with `http://` or `https://`.", XM_RED_WARN),
+                embed=_builder_notice_embed("Invalid URL", f"{EMOJIS['internet']} Thumbnail URL must start with `http://` or `https://`.", XM_RED_WARN),
                 ephemeral=True,
             )
             return
         if img and not _is_valid_url(img):
             await interaction.response.send_message(
-                embed=_builder_notice_embed("Invalid URL", "Image URL must start with `http://` or `https://`.", XM_RED_WARN),
+                embed=_builder_notice_embed("Invalid URL", f"{EMOJIS['internet']} Image URL must start with `http://` or `https://`.", XM_RED_WARN),
                 ephemeral=True,
             )
             return
@@ -452,7 +512,7 @@ class FooterTimeModal(discord.ui.Modal, title="Footer & Timestamp"):
         f_icon = self.footer_icon_input.value.strip() or None
         if f_icon and not _is_valid_url(f_icon):
             await interaction.response.send_message(
-                embed=_builder_notice_embed("Invalid URL", "Footer icon URL must start with `http://` or `https://`.", XM_RED_WARN),
+                embed=_builder_notice_embed("Invalid URL", f"{EMOJIS['internet']} Footer icon URL must start with `http://` or `https://`.", XM_RED_WARN),
                 ephemeral=True,
             )
             return
@@ -573,6 +633,7 @@ class TargetChannelSelect(discord.ui.Select):
                         label=f"#{ch.name}"[:100],
                         value=str(ch.id),
                         description=f"ID: {ch.id}"[:100],
+                        emoji=_btn_emoji("server"),
                         default=(ch.id == selected_id),
                     )
                 )
@@ -583,6 +644,7 @@ class TargetChannelSelect(discord.ui.Select):
                     label="No channels available in dropdown",
                     value="none",
                     description="Use 'Channel ID' button to set manually",
+                    emoji=_btn_emoji("warning"),
                 )
             )
 
@@ -626,7 +688,7 @@ class EmbedBuilderView(discord.ui.View):
         btn_title_author = discord.ui.Button(
             label="Title & Author",
             style=discord.ButtonStyle.secondary,
-            emoji="🏷️",
+            emoji=_btn_emoji("book"),
             row=0,
         )
         btn_title_author.callback = self._on_title_author
@@ -635,7 +697,7 @@ class EmbedBuilderView(discord.ui.View):
         btn_body_media = discord.ui.Button(
             label="Body & Media",
             style=discord.ButtonStyle.secondary,
-            emoji="🎨",
+            emoji=_btn_emoji("dev_feature"),
             row=0,
         )
         btn_body_media.callback = self._on_body_media
@@ -644,7 +706,7 @@ class EmbedBuilderView(discord.ui.View):
         btn_footer = discord.ui.Button(
             label="Footer & Time",
             style=discord.ButtonStyle.secondary,
-            emoji="🕒",
+            emoji=_btn_emoji("notification"),
             row=0,
         )
         btn_footer.callback = self._on_footer
@@ -654,7 +716,7 @@ class EmbedBuilderView(discord.ui.View):
         btn_add_field = discord.ui.Button(
             label="+ Field",
             style=discord.ButtonStyle.secondary,
-            emoji="➕",
+            emoji=_btn_emoji("logs"),
             row=1,
         )
         btn_add_field.callback = self._on_add_field
@@ -663,7 +725,7 @@ class EmbedBuilderView(discord.ui.View):
         btn_clear_fields = discord.ui.Button(
             label="Clear Fields",
             style=discord.ButtonStyle.secondary,
-            emoji="🧹",
+            emoji=_btn_emoji("no"),
             row=1,
         )
         btn_clear_fields.callback = self._on_clear_fields
@@ -672,7 +734,7 @@ class EmbedBuilderView(discord.ui.View):
         btn_channel_id = discord.ui.Button(
             label="Channel ID",
             style=discord.ButtonStyle.secondary,
-            emoji="#️⃣",
+            emoji=_btn_emoji("server"),
             row=1,
         )
         btn_channel_id.callback = self._on_channel_id
@@ -681,7 +743,7 @@ class EmbedBuilderView(discord.ui.View):
         btn_reset = discord.ui.Button(
             label="Reset Blank",
             style=discord.ButtonStyle.secondary,
-            emoji="🔄",
+            emoji=_btn_emoji("utility"),
             row=1,
         )
         btn_reset.callback = self._on_reset
@@ -694,7 +756,7 @@ class EmbedBuilderView(discord.ui.View):
         btn_send = discord.ui.Button(
             label="Send Embed",
             style=discord.ButtonStyle.danger,
-            emoji="📨",
+            emoji=_btn_emoji("mail"),
             row=3,
         )
         btn_send.callback = self._on_send
@@ -706,7 +768,7 @@ class EmbedBuilderView(discord.ui.View):
             await interaction.response.send_message(
                 embed=_builder_notice_embed(
                     "Panel Locked to Creator",
-                    "Only the staff member who opened this embed builder panel can interact with it.",
+                    f"{EMOJIS['admin']} Only the staff member who opened this embed builder panel can interact with it.",
                     XM_RED_DARK,
                 ),
                 ephemeral=True,
@@ -716,7 +778,7 @@ class EmbedBuilderView(discord.ui.View):
             await interaction.response.send_message(
                 embed=_builder_notice_embed(
                     "Staff Access Required",
-                    "Only **X Management** staff members can use the embed builder.",
+                    f"{EMOJIS['moderator']} Only **X Management** staff members can use the embed builder.",
                     XM_RED_DARK,
                 ),
                 ephemeral=True,
@@ -773,7 +835,7 @@ class EmbedBuilderView(discord.ui.View):
             await interaction.response.send_message(
                 embed=_builder_notice_embed(
                     "No Channel Selected",
-                    "Select a target channel from the dropdown (or click **Channel ID**) first.",
+                    f"{EMOJIS['server']} Select a target channel from the dropdown (or click **Channel ID**) first.",
                     XM_RED_WARN,
                 ),
                 ephemeral=True,
@@ -824,7 +886,7 @@ class EmbedBuilderView(discord.ui.View):
         await interaction.response.send_message(
             embed=_builder_notice_embed(
                 "Embed Sent",
-                f"Your embed has been dispatched to {target_mention}.",
+                f"{EMOJIS['mail']} Your embed has been dispatched to {target_mention}.",
                 XM_SUCCESS,
             ),
             ephemeral=True,
@@ -852,7 +914,7 @@ class EmbedBuilderCog(commands.Cog):
         if not await is_staff_member(self.bot, user_id):
             emb = _builder_notice_embed(
                 "Staff Access Required",
-                "Only personnel listed in the **X Management** staff registry can open the embed builder.",
+                f"{EMOJIS['moderator']} Only personnel listed in the **X Management** staff registry can open the embed builder.",
                 XM_RED_DARK,
             )
             if ephemeral:
