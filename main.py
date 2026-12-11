@@ -15,6 +15,45 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RESERVED_FILES = {"main", "requirements"}
 TOKEN = os.getenv("DISCORD_TOKEN")
 
+# Custom Application Emojis
+EMOJIS = {
+    "logs": "<:Logs:1580711812670816377>",
+    "check": "<:Check:1580711789367136316>",
+    "punishment": "<:Punishment:1580711743846486057>",
+    "bot": "<:Bot:1580711701366710433>",
+    "dev_feature": "<:DeveloperFeature:1580711523779612772>",
+    "moderator": "<:Moderator:1580711496646926336>",
+    "developer": "<:Developer:1580711454590640168>",
+    "info": "<:Information:1580711347300081856>",
+    "internet": "<:Internet:1580711327754625125>",
+    "fire": "<:Fire:1580711296901320744>",
+    "owner": "<:Owner:1580711269105672293>",
+    "book": "<:Book:1580711250889805835>",
+    "vip": "<:VIP:1580711203850813542>",
+    "warning": "<:Warning:1580711137509380117>",
+    "home": "<:Home:1580711118916161636>",
+    "member": "<:Member:1580711100457164830>",
+    "booster": "<:Booster:1580711081641508886>",
+    "money": "<:Money:1580709538867183616>",
+    "admin": "<:Administrator:1580711836913901588>",
+    "mail": "<:Mail:1580949857286488135>",
+    "database": "<:Database:1580949798410789020>",
+    "copy": "<:Copy:1580949760632692947>",
+    "notification": "<:Notification:1580949715132874783>",
+    "yes": "<:Yes:1580714782728913006>",
+    "maybe": "<:Maybe:1580714749467951259>",
+    "no": "<:No:1580714703813091463>",
+    "utility": "<:Utility:1580950270484021428>",
+    "report": "<:Report:1580950238619770950>",
+    "discord": "<:Discord:1580950206642520125>",
+    "inactive": "<:Inactive:1580950146102075522>",
+    "stats": "<:Statistics:1580950093107044412>",
+    "webhook": "<:Webhook:1580950050962673804>",
+    "active": "<:Active:1580950022881677352>",
+    "server": "<:Server:1580949990245933077>",
+    "settings": "<:Settings:1580949920733601842>",
+}
+
 # X Management Theme Palette
 XM_PRIMARY = discord.Color.from_rgb(200, 25, 35)     # Formal Crimson
 XM_SUCCESS = discord.Color.from_rgb(34, 139, 87)     # Formal Emerald
@@ -221,7 +260,7 @@ def _parse_server_ids_from_text(content: str) -> list[int]:
 
 
 def _format_server_registry_payload(server_ids: list[int]) -> str:
-    header = "**X MANAGEMENT — AUTHORIZED SERVER REGISTRY**\n"
+    header = f"{EMOJIS['server']} **X MANAGEMENT — AUTHORIZED SERVER REGISTRY**\n"
     if not server_ids:
         return f"{header}```\nNo servers currently authorized.\n```"
     lines = "\n".join(str(sid) for sid in server_ids)
@@ -350,7 +389,7 @@ def _parse_module_states_from_text(content: str) -> dict[str, str]:
 
 
 def _format_module_registry_payload(states: dict[str, str]) -> str:
-    header = "**X MANAGEMENT — MODULE STATE REGISTRY**\n"
+    header = f"{EMOJIS['database']} **X MANAGEMENT — MODULE STATE REGISTRY**\n"
     if not states:
         return f"{header}```\nNo modules registered.\n```"
     lines = []
@@ -489,8 +528,8 @@ class ModularBot(commands.Bot):
                 if not interaction.response.is_done():
                     await interaction.response.send_message(
                         embed=make_embed(
-                            "Unauthorized Server",
-                            "This server is not currently under **X Management**.",
+                            f"{EMOJIS['no']} Unauthorized Server",
+                            f"{EMOJIS['server']} This server is not currently under **X Management**.",
                             XM_ERROR,
                         ),
                         ephemeral=True,
@@ -503,8 +542,8 @@ class ModularBot(commands.Bot):
             if not interaction.response.is_done():
                 await interaction.response.send_message(
                     embed=make_embed(
-                        "Module Locked",
-                        f"The **`{_format_module_display_name(mod_name)}`** module is currently locked by **X Management**.",
+                        f"{EMOJIS['warning']} Module Locked",
+                        f"{EMOJIS['admin']} The **`{_format_module_display_name(mod_name)}`** module is currently locked by **X Management**.",
                         XM_WARNING,
                     ),
                     ephemeral=True,
@@ -518,8 +557,8 @@ class ModularBot(commands.Bot):
         if not interaction.response.is_done():
             await interaction.response.send_message(
                 embed=make_embed(
-                    "Access Restricted",
-                    "**X Management** restricts this command to authorized personnel.",
+                    f"{EMOJIS['no']} Access Restricted",
+                    f"{EMOJIS['admin']} **X Management** restricts this command to authorized personnel.",
                     XM_ERROR,
                 ),
                 ephemeral=True,
@@ -541,8 +580,8 @@ async def global_prefix_check(ctx: commands.Context) -> bool:
         if not approved:
             await ctx.send(
                 embed=make_embed(
-                    "Unauthorized Server",
-                    "This server is not currently under **X Management**.",
+                    f"{EMOJIS['no']} Unauthorized Server",
+                    f"{EMOJIS['server']} This server is not currently under **X Management**.",
                     XM_ERROR,
                 )
             )
@@ -553,8 +592,8 @@ async def global_prefix_check(ctx: commands.Context) -> bool:
     if mod_name and await is_module_locked(bot, mod_name):
         await ctx.send(
             embed=make_embed(
-                "Module Locked",
-                f"The **`{_format_module_display_name(mod_name)}`** module is currently locked by **X Management**.",
+                f"{EMOJIS['warning']} Module Locked",
+                f"{EMOJIS['admin']} The **`{_format_module_display_name(mod_name)}`** module is currently locked by **X Management**.",
                 XM_WARNING,
             )
         )
@@ -646,14 +685,39 @@ def get_module_commands(mod_name: str) -> list[str]:
 
 def status_badge(status: str) -> str:
     return {
-        "enabled": "`ENABLED`",
-        "locked": "`LOCKED`",
-        "disabled": "`DISABLED`",
+        "enabled": f"{EMOJIS['active']} `ENABLED`",
+        "locked": f"{EMOJIS['admin']} `LOCKED`",
+        "disabled": f"{EMOJIS['inactive']} `DISABLED`",
     }.get(status, f"`{status.upper()}`")
 
 
 def status_indicator(status: str) -> str:
-    return {"enabled": "●", "locked": "■", "disabled": "○"}.get(status, "•")
+    return {
+        "enabled": EMOJIS["active"],
+        "locked": EMOJIS["admin"],
+        "disabled": EMOJIS["inactive"],
+    }.get(status, "•")
+
+
+def get_module_emoji(mod_name: str) -> str:
+    """Return a matching custom emoji for known module names."""
+    mapping = {
+        "moderation": EMOJIS["moderator"],
+        "logs": EMOJIS["logs"],
+        "dm": EMOJIS["mail"],
+        "modmail": EMOJIS["mail"],
+        "database": EMOJIS["database"],
+        "utility": EMOJIS["utility"],
+        "stats": EMOJIS["stats"],
+        "statistics": EMOJIS["stats"],
+        "webhook": EMOJIS["webhook"],
+        "settings": EMOJIS["settings"],
+        "report": EMOJIS["report"],
+        "info": EMOJIS["info"],
+        "information": EMOJIS["info"],
+        "bot": EMOJIS["bot"],
+    }
+    return mapping.get(mod_name.lower(), EMOJIS["dev_feature"])
 
 
 async def build_modules_embed() -> discord.Embed:
@@ -683,7 +747,7 @@ async def build_modules_embed() -> discord.Embed:
     disabled_count = list(resolved_statuses.values()).count("disabled")
 
     embed = discord.Embed(
-        title="X Management • Module Control Panel",
+        title=f"{EMOJIS['settings']} X Management • Module Control Panel",
         color=XM_PRIMARY,
         timestamp=discord.utils.utcnow(),
     )
@@ -692,16 +756,16 @@ async def build_modules_embed() -> discord.Embed:
         embed.set_thumbnail(url=bot.user.display_avatar.url)
 
     if not available:
-        embed.description = "*No extension modules were detected in the root directory.*"
+        embed.description = f"{EMOJIS['info']} *No extension modules were detected in the root directory.*"
         embed.set_footer(text="X Management • Administrative Control System")
         return embed
 
     embed.description = (
-        f"**System Summary:** `{len(available)}` Total  •  "
-        f"`{enabled_count}` Enabled  •  "
-        f"`{locked_count}` Locked  •  "
-        f"`{disabled_count}` Disabled\n"
-        f"**State Registry:** <#{MODULE_REGISTRY_THREAD_ID}>"
+        f"{EMOJIS['stats']} **System Summary:** `{len(available)}` Total  •  "
+        f"{EMOJIS['active']} `{enabled_count}` Enabled  •  "
+        f"{EMOJIS['admin']} `{locked_count}` Locked  •  "
+        f"{EMOJIS['inactive']} `{disabled_count}` Disabled\n"
+        f"{EMOJIS['database']} **State Registry:** <#{MODULE_REGISTRY_THREAD_ID}>"
     )
 
     for mod_name in available:
@@ -710,8 +774,8 @@ async def build_modules_embed() -> discord.Embed:
         cmd_text = " ".join(f"`{c}`" for c in cmds) if cmds else "*No registered commands*"
 
         embed.add_field(
-            name=f"{status_indicator(status)} {_format_module_display_name(mod_name)} (`{mod_name}.py`)",
-            value=f"**State:** {status_badge(status)}\n**Commands:** {cmd_text}",
+            name=f"{get_module_emoji(mod_name)} {_format_module_display_name(mod_name)} (`{mod_name}.py`)",
+            value=f"**State:** {status_badge(status)}\n{EMOJIS['utility']} **Commands:** {cmd_text}",
             inline=False,
         )
 
@@ -738,53 +802,53 @@ async def execute_module_action(mod_name: str, mode: str, state: bool) -> tuple[
                 await save_module_states(bot, states, registry_msg)
             bot._configure_all_app_commands()
             await bot.tree.sync()
-            return True, f"Module **`{display_name}`** (`{mod_name}.py`) has been reloaded and application commands synchronized."
+            return True, f"{EMOJIS['check']} Module **`{display_name}`** (`{mod_name}.py`) has been reloaded and application commands synchronized."
         except Exception as e:
-            return False, f"Failed to reload **`{display_name}`**:\n```py\n{e}\n```"
+            return False, f"{EMOJIS['no']} Failed to reload **`{display_name}`**:\n```py\n{e}\n```"
 
     if mode == "enable":
         if state:
             if is_loaded:
                 await set_module_state_in_registry(bot, mod_name, "enabled")
-                return False, f"Module **`{display_name}`** is already enabled."
+                return False, f"{EMOJIS['info']} Module **`{display_name}`** is already enabled."
             try:
                 await bot.load_extension(mod_name)
                 await set_module_state_in_registry(bot, mod_name, "enabled")
                 bot._configure_all_app_commands()
                 await bot.tree.sync()
-                return True, f"Module **`{display_name}`** is now **Enabled** and logged in <#{MODULE_REGISTRY_THREAD_ID}>."
+                return True, f"{EMOJIS['active']} Module **`{display_name}`** is now **Enabled** and logged in <#{MODULE_REGISTRY_THREAD_ID}>."
             except Exception as e:
-                return False, f"Failed to enable **`{display_name}`**:\n```py\n{e}\n```"
+                return False, f"{EMOJIS['no']} Failed to enable **`{display_name}`**:\n```py\n{e}\n```"
         else:
             if not is_loaded:
                 await set_module_state_in_registry(bot, mod_name, "disabled")
-                return False, f"Module **`{display_name}`** is already disabled."
+                return False, f"{EMOJIS['info']} Module **`{display_name}`** is already disabled."
             try:
                 await bot.unload_extension(mod_name)
                 await set_module_state_in_registry(bot, mod_name, "disabled")
                 await bot.tree.sync()
-                return True, f"Module **`{display_name}`** is now **Disabled** and logged in <#{MODULE_REGISTRY_THREAD_ID}>."
+                return True, f"{EMOJIS['inactive']} Module **`{display_name}`** is now **Disabled** and logged in <#{MODULE_REGISTRY_THREAD_ID}>."
             except Exception as e:
-                return False, f"Failed to disable **`{display_name}`**:\n```py\n{e}\n```"
+                return False, f"{EMOJIS['no']} Failed to disable **`{display_name}`**:\n```py\n{e}\n```"
 
     if mode == "lock":
         if state:
             if await is_module_locked(bot, mod_name):
-                return False, f"Module **`{display_name}`** is already locked to `{OWNER_ID}`."
+                return False, f"{EMOJIS['info']} Module **`{display_name}`** is already locked to `{OWNER_ID}`."
             if not is_loaded:
                 await bot.load_extension(mod_name)
                 bot._configure_all_app_commands()
                 await bot.tree.sync()
             await set_module_state_in_registry(bot, mod_name, "locked")
-            return True, f"Module **`{display_name}`** is now **Locked** exclusively to `{OWNER_ID}` in <#{MODULE_REGISTRY_THREAD_ID}>."
+            return True, f"{EMOJIS['admin']} Module **`{display_name}`** is now **Locked** exclusively to `{OWNER_ID}` in <#{MODULE_REGISTRY_THREAD_ID}>."
         else:
             if not await is_module_locked(bot, mod_name):
-                return False, f"Module **`{display_name}`** is already unlocked."
+                return False, f"{EMOJIS['info']} Module **`{display_name}`** is already unlocked."
             new_state = "enabled" if is_loaded else "disabled"
             await set_module_state_in_registry(bot, mod_name, new_state)
-            return True, f"Module **`{display_name}`** has been **Unlocked** (`{new_state.capitalize()}`) in <#{MODULE_REGISTRY_THREAD_ID}>."
+            return True, f"{EMOJIS['check']} Module **`{display_name}`** has been **Unlocked** (`{new_state.capitalize()}`) in <#{MODULE_REGISTRY_THREAD_ID}>."
 
-    return False, "Unrecognized module operation."
+    return False, f"{EMOJIS['warning']} Unrecognized module operation."
 
 
 # ---------------------------------------------------------------------------
@@ -805,9 +869,10 @@ class ModuleSelect(discord.ui.Select):
 
             options.append(
                 discord.SelectOption(
-                    label=f"{status_indicator(status)} {_format_module_display_name(mod)}",
+                    label=_format_module_display_name(mod),
                     value=mod,
-                    description=f"{_format_module_display_name(mod)} - {status.capitalize()}",
+                    description=f"State: {status.capitalize()} • {mod}.py",
+                    emoji=discord.PartialEmoji.from_str(status_indicator(status)),
                     default=(mod == selected),
                 )
             )
@@ -823,8 +888,8 @@ class ModuleSelect(discord.ui.Select):
         if not _is_owner_id(_get_interaction_user_id(interaction)):
             await interaction.response.send_message(
                 embed=make_embed(
-                    "Access Denied",
-                    "**X Management** restricts administrative controls to the system owner.",
+                    f"{EMOJIS['no']} Access Denied",
+                    f"{EMOJIS['owner']} **X Management** restricts administrative controls to the system owner.",
                     XM_ERROR,
                 ),
                 ephemeral=True,
@@ -852,8 +917,8 @@ class ModuleControlView(discord.ui.View):
         if not _is_owner_id(_get_interaction_user_id(interaction)):
             await interaction.response.send_message(
                 embed=make_embed(
-                    "Access Denied",
-                    "**X Management** restricts administrative controls to the system owner.",
+                    f"{EMOJIS['no']} Access Denied",
+                    f"{EMOJIS['owner']} **X Management** restricts administrative controls to the system owner.",
                     XM_ERROR,
                 ),
                 ephemeral=True,
@@ -883,6 +948,7 @@ class ModuleControlView(discord.ui.View):
 
         toggle_btn = discord.ui.Button(
             label="Disable Module" if is_loaded else "Enable Module",
+            emoji=discord.PartialEmoji.from_str(EMOJIS["inactive"] if is_loaded else EMOJIS["active"]),
             style=discord.ButtonStyle.danger if is_loaded else discord.ButtonStyle.success,
             row=1,
         )
@@ -891,6 +957,7 @@ class ModuleControlView(discord.ui.View):
 
         lock_btn = discord.ui.Button(
             label="Unlock Module" if is_locked else "Lock Module",
+            emoji=discord.PartialEmoji.from_str(EMOJIS["check"] if is_locked else EMOJIS["admin"]),
             style=discord.ButtonStyle.secondary,
             disabled=not is_loaded,
             row=1,
@@ -900,6 +967,7 @@ class ModuleControlView(discord.ui.View):
 
         reload_btn = discord.ui.Button(
             label="Reload Module",
+            emoji=discord.PartialEmoji.from_str(EMOJIS["utility"]),
             style=discord.ButtonStyle.primary,
             row=1,
         )
@@ -916,7 +984,7 @@ class ModuleControlView(discord.ui.View):
         await interaction.edit_original_response(embed=embed, view=self)
         await interaction.followup.send(
             embed=make_embed(
-                "Module Updated" if ok else "Operation Failed",
+                f"{EMOJIS['check']} Module Updated" if ok else f"{EMOJIS['no']} Operation Failed",
                 msg,
                 XM_SUCCESS if ok else XM_ERROR,
             ),
@@ -985,8 +1053,8 @@ async def _handle_approve_server(raw_server_id: str) -> discord.Embed:
     server_id = _validate_server_id(raw_server_id)
     if server_id is None:
         return make_embed(
-            "Invalid Server ID",
-            "Please provide a valid 17–20 digit Discord Server ID.\n**Usage:** `!approveserver <server_id>` or `/approveserver`",
+            f"{EMOJIS['warning']} Invalid Server ID",
+            f"{EMOJIS['info']} Please provide a valid 17–20 digit Discord Server ID.\n**Usage:** `!approveserver <server_id>` or `/approveserver`",
             XM_WARNING,
         )
 
@@ -994,7 +1062,7 @@ async def _handle_approve_server(raw_server_id: str) -> discord.Embed:
         added, all_ids = await add_approved_server(bot, server_id)
     except Exception as e:
         return make_embed(
-            "Registry Error",
+            f"{EMOJIS['no']} Registry Error",
             f"Unable to update the authorization registry thread:\n```py\n{e}\n```",
             XM_ERROR,
         )
@@ -1004,19 +1072,19 @@ async def _handle_approve_server(raw_server_id: str) -> discord.Embed:
 
     if not added:
         return make_embed(
-            "Already Authorized",
-            f"Server {guild_label} is already registered under **X Management**.",
+            f"{EMOJIS['warning']} Already Authorized",
+            f"{EMOJIS['server']} Server {guild_label} is already registered under **X Management**.",
             XM_WARNING,
-            fields=[("Total Authorized Servers", f"`{len(all_ids)}`", True)],
+            fields=[(f"{EMOJIS['stats']} Total Authorized Servers", f"`{len(all_ids)}`", True)],
         )
 
     return make_embed(
-        "Server Approved",
-        f"Server {guild_label} has been added to the **X Management** registry.",
+        f"{EMOJIS['yes']} Server Approved",
+        f"{EMOJIS['server']} Server {guild_label} has been added to the **X Management** registry.",
         XM_SUCCESS,
         fields=[
-            ("Registry Location", f"<#{SERVER_REGISTRY_THREAD_ID}>", True),
-            ("Total Authorized Servers", f"`{len(all_ids)}`", True),
+            (f"{EMOJIS['database']} Registry Location", f"<#{SERVER_REGISTRY_THREAD_ID}>", True),
+            (f"{EMOJIS['stats']} Total Authorized Servers", f"`{len(all_ids)}`", True),
         ],
     )
 
@@ -1025,8 +1093,8 @@ async def _handle_deny_server(raw_server_id: str) -> discord.Embed:
     server_id = _validate_server_id(raw_server_id)
     if server_id is None:
         return make_embed(
-            "Invalid Server ID",
-            "Please provide a valid 17–20 digit Discord Server ID.\n**Usage:** `!denyserver <server_id>` or `/denyserver`",
+            f"{EMOJIS['warning']} Invalid Server ID",
+            f"{EMOJIS['info']} Please provide a valid 17–20 digit Discord Server ID.\n**Usage:** `!denyserver <server_id>` or `/denyserver`",
             XM_WARNING,
         )
 
@@ -1034,7 +1102,7 @@ async def _handle_deny_server(raw_server_id: str) -> discord.Embed:
         removed, all_ids = await remove_approved_server(bot, server_id)
     except Exception as e:
         return make_embed(
-            "Registry Error",
+            f"{EMOJIS['no']} Registry Error",
             f"Unable to update the authorization registry thread:\n```py\n{e}\n```",
             XM_ERROR,
         )
@@ -1044,19 +1112,19 @@ async def _handle_deny_server(raw_server_id: str) -> discord.Embed:
 
     if not removed:
         return make_embed(
-            "Server Not Found",
-            f"Server {guild_label} is not currently listed in the **X Management** registry.",
+            f"{EMOJIS['warning']} Server Not Found",
+            f"{EMOJIS['server']} Server {guild_label} is not currently listed in the **X Management** registry.",
             XM_WARNING,
-            fields=[("Total Authorized Servers", f"`{len(all_ids)}`", True)],
+            fields=[(f"{EMOJIS['stats']} Total Authorized Servers", f"`{len(all_ids)}`", True)],
         )
 
     return make_embed(
-        "Server Authorization Revoked",
-        f"Server {guild_label} has been removed from the **X Management** registry and can no longer execute commands.",
+        f"{EMOJIS['punishment']} Server Authorization Revoked",
+        f"{EMOJIS['server']} Server {guild_label} has been removed from the **X Management** registry and can no longer execute commands.",
         XM_ERROR,
         fields=[
-            ("Registry Location", f"<#{SERVER_REGISTRY_THREAD_ID}>", True),
-            ("Total Authorized Servers", f"`{len(all_ids)}`", True),
+            (f"{EMOJIS['database']} Registry Location", f"<#{SERVER_REGISTRY_THREAD_ID}>", True),
+            (f"{EMOJIS['stats']} Total Authorized Servers", f"`{len(all_ids)}`", True),
         ],
     )
 
@@ -1066,27 +1134,31 @@ async def _handle_list_servers() -> discord.Embed:
         approved_ids, _ = await fetch_approved_servers(bot, force_refresh=True)
     except Exception as e:
         return make_embed(
-            "Registry Error",
+            f"{EMOJIS['no']} Registry Error",
             f"Unable to read the authorization registry thread:\n```py\n{e}\n```",
             XM_ERROR,
         )
 
     if not approved_ids:
-        desc = "*No servers are currently authorized.*"
+        desc = f"{EMOJIS['info']} *No servers are currently authorized.*"
     else:
         lines = []
         for sid in approved_ids:
             g = bot.get_guild(sid)
-            lines.append(f"• **{g.name}** (`{sid}`)" if g else f"• `{sid}`")
+            lines.append(
+                f"{EMOJIS['server']} **{g.name}** (`{sid}`)"
+                if g
+                else f"{EMOJIS['discord']} `{sid}`"
+            )
         desc = "\n".join(lines)
 
     return make_embed(
-        "X Management • Authorized Servers",
+        f"{EMOJIS['server']} X Management • Authorized Servers",
         desc,
         XM_PRIMARY,
         fields=[
-            ("Registry Thread", f"<#{SERVER_REGISTRY_THREAD_ID}>", True),
-            ("Total Count", f"`{len(approved_ids)}`", True),
+            (f"{EMOJIS['database']} Registry Thread", f"<#{SERVER_REGISTRY_THREAD_ID}>", True),
+            (f"{EMOJIS['stats']} Total Count", f"`{len(approved_ids)}`", True),
         ],
     )
 
@@ -1098,8 +1170,8 @@ async def approve_server_prefix(ctx: commands.Context, serverid: str | None = No
     if not serverid:
         await ctx.send(
             embed=make_embed(
-                "Missing Parameter",
-                "Specify the Server ID to authorize.\n**Usage:** `!approveserver <server_id>`",
+                f"{EMOJIS['warning']} Missing Parameter",
+                f"{EMOJIS['info']} Specify the Server ID to authorize.\n**Usage:** `!approveserver <server_id>`",
                 XM_WARNING,
             )
         )
@@ -1114,8 +1186,8 @@ async def approve_server_slash(interaction: discord.Interaction, serverid: str):
     if not _is_owner_id(_get_interaction_user_id(interaction)):
         await interaction.response.send_message(
             embed=make_embed(
-                "Access Denied",
-                f"This command is restricted to `{OWNER_ID}`.",
+                f"{EMOJIS['no']} Access Denied",
+                f"{EMOJIS['owner']} This command is restricted to `{OWNER_ID}`.",
                 XM_ERROR,
             ),
             ephemeral=True,
@@ -1133,8 +1205,8 @@ async def deny_server_prefix(ctx: commands.Context, serverid: str | None = None)
     if not serverid:
         await ctx.send(
             embed=make_embed(
-                "Missing Parameter",
-                "Specify the Server ID to revoke.\n**Usage:** `!denyserver <server_id>`",
+                f"{EMOJIS['warning']} Missing Parameter",
+                f"{EMOJIS['info']} Specify the Server ID to revoke.\n**Usage:** `!denyserver <server_id>`",
                 XM_WARNING,
             )
         )
@@ -1149,8 +1221,8 @@ async def deny_server_slash(interaction: discord.Interaction, serverid: str):
     if not _is_owner_id(_get_interaction_user_id(interaction)):
         await interaction.response.send_message(
             embed=make_embed(
-                "Access Denied",
-                f"This command is restricted to `{OWNER_ID}`.",
+                f"{EMOJIS['no']} Access Denied",
+                f"{EMOJIS['owner']} This command is restricted to `{OWNER_ID}`.",
                 XM_ERROR,
             ),
             ephemeral=True,
@@ -1174,8 +1246,8 @@ async def approved_servers_slash(interaction: discord.Interaction):
     if not _is_owner_id(_get_interaction_user_id(interaction)):
         await interaction.response.send_message(
             embed=make_embed(
-                "Access Denied",
-                f"This command is restricted to `{OWNER_ID}`.",
+                f"{EMOJIS['no']} Access Denied",
+                f"{EMOJIS['owner']} This command is restricted to `{OWNER_ID}`.",
                 XM_ERROR,
             ),
             ephemeral=True,
@@ -1193,8 +1265,8 @@ async def server_auth_prefix_error(ctx: commands.Context, error):
     if isinstance(error, commands.CheckFailure):
         await ctx.send(
             embed=make_embed(
-                "Access Denied",
-                f"This command is restricted to `{OWNER_ID}`.",
+                f"{EMOJIS['no']} Access Denied",
+                f"{EMOJIS['owner']} This command is restricted to `{OWNER_ID}`.",
                 XM_ERROR,
             )
         )
@@ -1237,23 +1309,24 @@ async def status_command(
             if bot.current_activity and getattr(bot.current_activity, "name", None)
             else "*None*"
         )
+        presence_emoji = EMOJIS["inactive"] if bot.current_presence == discord.Status.invisible else EMOJIS["active"]
         embed = make_embed(
-            "X Management • Presence Configuration",
+            f"{EMOJIS['bot']} X Management • Presence Configuration",
             "Manage the active presence status and custom activity displayed by the system.",
             XM_PRIMARY,
             fields=[
-                ("Presence State", f"`{bot.current_presence.name.upper()}`", True),
-                ("Active Status", current_act, True),
+                (f"{presence_emoji} Presence State", f"`{bot.current_presence.name.upper()}`", True),
+                (f"{EMOJIS['notification']} Active Status", current_act, True),
                 (
-                    "Command Reference",
+                    f"{EMOJIS['book']} Command Reference",
                     (
-                        "• `!status <online|idle|dnd|invisible>`\n"
-                        "• `!status playing <text>`\n"
-                        "• `!status watching <text>`\n"
-                        "• `!status listening <text>`\n"
-                        "• `!status competing <text>`\n"
-                        "• `!status streaming <url> <title>`\n"
-                        "• `!status clear`"
+                        f"{EMOJIS['utility']} `!status <online|idle|dnd|invisible>`\n"
+                        f"{EMOJIS['utility']} `!status playing <text>`\n"
+                        f"{EMOJIS['utility']} `!status watching <text>`\n"
+                        f"{EMOJIS['utility']} `!status listening <text>`\n"
+                        f"{EMOJIS['utility']} `!status competing <text>`\n"
+                        f"{EMOJIS['internet']} `!status streaming <url> <title>`\n"
+                        f"{EMOJIS['no']} `!status clear`"
                     ),
                     False,
                 ),
@@ -1269,7 +1342,7 @@ async def status_command(
         await bot.change_presence(status=bot.current_presence, activity=None)
         await ctx.send(
             embed=make_embed(
-                "Activity Cleared",
+                f"{EMOJIS['check']} Activity Cleared",
                 "Custom activity status has been removed.",
                 XM_SUCCESS,
             )
@@ -1280,9 +1353,10 @@ async def status_command(
         new_status, label = presence_map[key]
         bot.current_presence = new_status
         await bot.change_presence(status=bot.current_presence, activity=bot.current_activity)
+        state_emoji = EMOJIS["inactive"] if new_status == discord.Status.invisible else EMOJIS["active"]
         await ctx.send(
             embed=make_embed(
-                "Presence Updated",
+                f"{state_emoji} Presence Updated",
                 f"System presence has been set to **{label}**.",
                 XM_SUCCESS,
             )
@@ -1293,7 +1367,7 @@ async def status_command(
         if not text:
             await ctx.send(
                 embed=make_embed(
-                    "Invalid Syntax",
+                    f"{EMOJIS['warning']} Invalid Syntax",
                     "**Usage:** `!status streaming <twitch_or_youtube_url> <title>`",
                     XM_WARNING,
                 )
@@ -1310,8 +1384,8 @@ async def status_command(
         ):
             await ctx.send(
                 embed=make_embed(
-                    "Invalid Stream URL",
-                    "Provide a valid Twitch or YouTube URL followed by the stream title.",
+                    f"{EMOJIS['warning']} Invalid Stream URL",
+                    f"{EMOJIS['internet']} Provide a valid Twitch or YouTube URL followed by the stream title.",
                     XM_WARNING,
                 )
             )
@@ -1321,8 +1395,8 @@ async def status_command(
         await bot.change_presence(status=bot.current_presence, activity=bot.current_activity)
         await ctx.send(
             embed=make_embed(
-                "Activity Updated",
-                f"**Streaming:** `{stream_name}`",
+                f"{EMOJIS['check']} Activity Updated",
+                f"{EMOJIS['internet']} **Streaming:** `{stream_name}`",
                 XM_SUCCESS,
             )
         )
@@ -1332,7 +1406,7 @@ async def status_command(
         if not text:
             await ctx.send(
                 embed=make_embed(
-                    "Missing Status Text",
+                    f"{EMOJIS['warning']} Missing Status Text",
                     f"Provide text following `{key}`.\n**Example:** `!status {key} X Management Systems`",
                     XM_WARNING,
                 )
@@ -1343,7 +1417,7 @@ async def status_command(
         await bot.change_presence(status=bot.current_presence, activity=bot.current_activity)
         await ctx.send(
             embed=make_embed(
-                "Activity Updated",
+                f"{EMOJIS['check']} Activity Updated",
                 f"**{label}** `{text}`",
                 XM_SUCCESS,
             )
@@ -1355,7 +1429,7 @@ async def status_command(
     await bot.change_presence(status=bot.current_presence, activity=bot.current_activity)
     await ctx.send(
         embed=make_embed(
-            "Activity Updated",
+            f"{EMOJIS['check']} Activity Updated",
             f"**Playing** `{full_text}`",
             XM_SUCCESS,
         )
@@ -1367,8 +1441,8 @@ async def status_command_error(ctx: commands.Context, error):
     if isinstance(error, commands.CheckFailure):
         await ctx.send(
             embed=make_embed(
-                "Access Denied",
-                f"This command is restricted to `{OWNER_ID}`.",
+                f"{EMOJIS['no']} Access Denied",
+                f"{EMOJIS['owner']} This command is restricted to `{OWNER_ID}`.",
                 XM_ERROR,
             )
         )
@@ -1392,8 +1466,8 @@ async def mod_command(
     if name is None or action is None:
         await ctx.send(
             embed=make_embed(
-                "Invalid Syntax",
-                "Run `!mod` to open the interactive control panel, or specify:\n`!mod <module_name> <enable|disable|lock|unlock|reload>`",
+                f"{EMOJIS['warning']} Invalid Syntax",
+                f"{EMOJIS['info']} Run `!mod` to open the interactive control panel, or specify:\n`!mod <module_name> <enable|disable|lock|unlock|reload>`",
                 XM_WARNING,
             )
         )
@@ -1406,8 +1480,8 @@ async def mod_command(
         avail_list = ", ".join(f"`{m}`" for m in available) or "*None*"
         await ctx.send(
             embed=make_embed(
-                "Module Not Found",
-                f"Module **`{mod_name}`** does not exist in the root directory.\n**Available Modules:** {avail_list}",
+                f"{EMOJIS['no']} Module Not Found",
+                f"Module **`{mod_name}`** does not exist in the root directory.\n{EMOJIS['dev_feature']} **Available Modules:** {avail_list}",
                 XM_ERROR,
             )
         )
@@ -1417,8 +1491,8 @@ async def mod_command(
     if parsed is None:
         await ctx.send(
             embed=make_embed(
-                "Invalid Action",
-                f"`{action}` is not a recognized module operation.\n**Supported Actions:** `enable`, `disable`, `lock`, `unlock`, `reload`",
+                f"{EMOJIS['warning']} Invalid Action",
+                f"`{action}` is not a recognized module operation.\n{EMOJIS['utility']} **Supported Actions:** `enable`, `disable`, `lock`, `unlock`, `reload`",
                 XM_WARNING,
             )
         )
@@ -1428,7 +1502,7 @@ async def mod_command(
     ok, message = await execute_module_action(mod_name, mode, state)
     await ctx.send(
         embed=make_embed(
-            "X Management • Module Updated" if ok else "X Management • Operation Notice",
+            f"{EMOJIS['settings']} X Management • Module Updated" if ok else f"{EMOJIS['warning']} X Management • Operation Notice",
             message,
             XM_SUCCESS if ok else XM_WARNING,
         )
@@ -1440,8 +1514,8 @@ async def mod_command_error(ctx: commands.Context, error):
     if isinstance(error, commands.CheckFailure):
         await ctx.send(
             embed=make_embed(
-                "Access Denied",
-                f"This command is restricted to `{OWNER_ID}`.",
+                f"{EMOJIS['no']} Access Denied",
+                f"{EMOJIS['owner']} This command is restricted to `{OWNER_ID}`.",
                 XM_ERROR,
             )
         )
@@ -1449,8 +1523,8 @@ async def mod_command_error(ctx: commands.Context, error):
     if isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
         await ctx.send(
             embed=make_embed(
-                "Invalid Syntax",
-                "**Usage:** `!mod` or `!mod <module_name> <enable|disable|lock|unlock|reload>`",
+                f"{EMOJIS['warning']} Invalid Syntax",
+                f"{EMOJIS['info']} **Usage:** `!mod` or `!mod <module_name> <enable|disable|lock|unlock|reload>`",
                 XM_WARNING,
             )
         )
