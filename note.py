@@ -56,6 +56,24 @@ STORAGE_CHANNEL_ID = 1579720350915235901
 META_PREFIX = "<!--XM_NOTE_META:"
 META_SUFFIX = "-->"
 
+# Custom X Management Emoji Set
+E_LOGS = "<:Logs:1580711812670816377>"
+E_CHECK = "<:Check:1580711789367136316>"
+E_INFO = "<:Information:1580711347300081856>"
+E_OWNER = "<:Owner:1580711269105672293>"
+E_BOOK = "<:Book:1580711250889805835>"
+E_WARNING = "<:Warning:1580711137509380117>"
+E_HOME = "<:Home:1580711118916161636>"
+E_MEMBER = "<:Member:1580711100457164830>"
+E_DATABASE = "<:Database:1580949798410789020>"
+E_YES = "<:Yes:1580714782728913006>"
+E_MAYBE = "<:Maybe:1580714749467951259>"
+E_NO = "<:No:1580714703813091463>"
+E_INACTIVE = "<:Inactive:1580950146102075522>"
+E_STATS = "<:Statistics:1580950093107044412>"
+E_ACTIVE = "<:Active:1580950022881677352>"
+E_SETTINGS = "<:Settings:1580949920733601842>"
+
 
 def _sanitize_filename(raw: str | None, fallback_title: str, default_ext: str = ".txt") -> str:
     source = (raw or "").strip() or fallback_title.strip() or "note"
@@ -128,18 +146,18 @@ class NoteEntry:
         )
 
     def build_storage_embed(self) -> discord.Embed:
-        body = self.content.strip() if self.content.strip() else "*[No note body recorded]*"
+        body = self.content.strip() if self.content.strip() else f"{E_INFO} *[No note body recorded]*"
         embed = make_embed(
-            f"📁 {self.case_label} — {self.name}",
+            f"{E_DATABASE} {self.case_label} — {self.name}",
             body[:3900],
             XM_PRIMARY,
             fields=[
-                ("Case ID", f"`Case {self.case_number}`", True),
-                ("Name", f"`{self.name}`", True),
-                ("Filename", f"`{self.filename}`", True),
-                ("Author", f"{self.author_name} (`{self.author_id}`)", True),
-                ("Created", f"<t:{self.created_at}:R>", True),
-                ("Updated", f"<t:{self.updated_at}:R>", True),
+                (f"{E_LOGS} Case ID", f"`Case {self.case_number}`", True),
+                (f"{E_BOOK} Name", f"`{self.name}`", True),
+                (f"{E_SETTINGS} Filename", f"`{self.filename}`", True),
+                (f"{E_MEMBER} Author", f"{self.author_name} (`{self.author_id}`)", True),
+                (f"{E_ACTIVE} Created", f"<t:{self.created_at}:R>", True),
+                (f"{E_STATS} Updated", f"<t:{self.updated_at}:R>", True),
             ],
         )
         if self.image_url:
@@ -147,17 +165,17 @@ class NoteEntry:
         return embed
 
     def build_view_embed(self) -> discord.Embed:
-        body = self.content.strip() if self.content.strip() else "*[No note body recorded]*"
+        body = self.content.strip() if self.content.strip() else f"{E_INFO} *[No note body recorded]*"
         embed = make_embed(
-            f"X Management • {self.case_label} — {self.name}",
+            f"{E_BOOK} {self.case_label} — {self.name}",
             body[:3950],
             XM_NEUTRAL,
             fields=[
-                ("Case ID", f"`Case {self.case_number}`", True),
-                ("Name", f"`{self.name}`", True),
-                ("Filename", f"`{self.filename}`", True),
-                ("Updated", f"<t:{self.updated_at}:f>", True),
-                ("Registry Channel", f"<#{STORAGE_CHANNEL_ID}>", True),
+                (f"{E_LOGS} Case ID", f"`Case {self.case_number}`", True),
+                (f"{E_BOOK} Name", f"`{self.name}`", True),
+                (f"{E_SETTINGS} Filename", f"`{self.filename}`", True),
+                (f"{E_STATS} Updated", f"<t:{self.updated_at}:f>", True),
+                (f"{E_DATABASE} Registry", f"<#{STORAGE_CHANNEL_ID}>", True),
             ],
         )
         if self.image_url:
@@ -172,15 +190,21 @@ class NoteSelectMenu(discord.ui.Select):
         for entry in page_notes[:10]:
             label = f"Case #{entry.case_number} | {entry.name}"[:100]
             desc = f"File: {entry.filename}"[:100]
+            emoji = (
+                discord.PartialEmoji.from_str(E_STATS)
+                if entry.image_url
+                else discord.PartialEmoji.from_str(E_BOOK)
+            )
             options.append(
                 discord.SelectOption(
                     label=label,
                     description=desc,
                     value=str(entry.case_number),
+                    emoji=emoji,
                 )
             )
         super().__init__(
-            placeholder="Select a note to view...",
+            placeholder=f"Select a case note to inspect...",
             min_values=1,
             max_values=1,
             options=options,
@@ -190,7 +214,9 @@ class NoteSelectMenu(discord.ui.Select):
         try:
             case_num = int(self.values[0])
         except ValueError:
-            await interaction.response.send_message("Invalid note selection.", ephemeral=True)
+            await interaction.response.send_message(
+                f"{E_WARNING} Invalid note selection.", ephemeral=True
+            )
             return
 
         entry = self.browser.cog.notes_cache.get(case_num)
@@ -200,7 +226,7 @@ class NoteSelectMenu(discord.ui.Select):
 
         if entry is None:
             await interaction.response.send_message(
-                f"Case #{case_num} no longer exists in storage.", ephemeral=True
+                f"{E_NO} Case `#{case_num}` no longer exists in storage.", ephemeral=True
             )
             return
 
@@ -227,7 +253,11 @@ class NoteDetailView(discord.ui.View):
         self.return_page = return_page
         self.title_prefix = title_prefix
 
-    @discord.ui.button(label="⬅️ Back to Menu", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(
+        label="Back to Menu",
+        emoji=discord.PartialEmoji.from_str(E_HOME),
+        style=discord.ButtonStyle.secondary,
+    )
     async def back_to_menu(self, interaction: discord.Interaction, button: discord.ui.Button):
         browser = NoteBrowserView(
             cog=self.cog,
@@ -267,7 +297,8 @@ class NoteBrowserView(discord.ui.View):
             self.add_item(NoteSelectMenu(self, page_notes))
 
         prev_btn = discord.ui.Button(
-            label="◀ Prev",
+            label="Prev",
+            emoji=discord.PartialEmoji.from_str(E_INACTIVE),
             style=discord.ButtonStyle.primary,
             disabled=self.page <= 0,
             row=1,
@@ -276,13 +307,15 @@ class NoteBrowserView(discord.ui.View):
 
         page_btn = discord.ui.Button(
             label=f"Page {self.page + 1}/{self.total_pages}",
+            emoji=discord.PartialEmoji.from_str(E_LOGS),
             style=discord.ButtonStyle.secondary,
             disabled=True,
             row=1,
         )
 
         next_btn = discord.ui.Button(
-            label="Next ▶",
+            label="Next",
+            emoji=discord.PartialEmoji.from_str(E_ACTIVE),
             style=discord.ButtonStyle.primary,
             disabled=self.page >= self.total_pages - 1,
             row=1,
@@ -296,25 +329,25 @@ class NoteBrowserView(discord.ui.View):
     def build_menu_embed(self) -> discord.Embed:
         page_notes = self._slice_page()
         if not page_notes:
-            desc = "No matching notes found in the registry."
+            desc = f"{E_INFO} No matching notes found in the registry."
         else:
             lines: list[str] = []
             start_idx = self.page * self.PER_PAGE
             for offset, item in enumerate(page_notes, start=start_idx + 1):
-                img_badge = " 🖼️" if item.image_url else ""
+                img_badge = f" {E_STATS}" if item.image_url else ""
                 lines.append(
-                    f"**{offset}.** `Case #{item.case_number}` — **{item.name}** (`{item.filename}`){img_badge}\n"
-                    f"└ *Updated <t:{item.updated_at}:R> by {item.author_name}*"
+                    f"{E_BOOK} **`{offset}.`** `Case #{item.case_number}` — **{item.name}** (`{item.filename}`){img_badge}\n"
+                    f"└ {E_MEMBER} *Updated <t:{item.updated_at}:R> by {item.author_name}*"
                 )
             desc = "\n".join(lines)[:3950]
 
         embed = make_embed(
-            f"🗂️ {self.title_prefix} ({len(self.entries)})",
+            f"{E_DATABASE} {self.title_prefix} ({len(self.entries)})",
             desc,
             XM_PRIMARY,
             fields=[
-                ("Pagination", f"Page `{self.page + 1}` of `{self.total_pages}` (10 per page)", True),
-                ("Registry Channel", f"<#{STORAGE_CHANNEL_ID}>", True),
+                (f"{E_LOGS} Pagination", f"Page `{self.page + 1}` of `{self.total_pages}` (10 per page)", True),
+                (f"{E_DATABASE} Registry", f"<#{STORAGE_CHANNEL_ID}>", True),
             ],
         )
         return embed
@@ -386,7 +419,7 @@ class Note(commands.Cog):
         body = ""
         if msg.embeds and msg.embeds[0].description:
             desc = msg.embeds[0].description
-            if desc != "*[No note body recorded]*":
+            if desc != f"{E_INFO} *[No note body recorded]*" and desc != "*[No note body recorded]*":
                 body = desc
         else:
             lines = [
@@ -489,14 +522,14 @@ class Note(commands.Cog):
     async def _check_permissions(self, actor: discord.abc.User, act: str) -> discord.Embed | None:
         if act in {"create", "edit", "delete"} and not self._is_owner(actor):
             return make_embed(
-                "Access Denied",
-                f"Only `{OWNER_ID}` can create, edit, or delete **X Management** case notes.",
+                f"{E_NO} Access Denied",
+                f"{E_OWNER} Only `{OWNER_ID}` can create, edit, or delete **X Management** case notes.",
                 XM_ERROR,
             )
         if actor.id != OWNER_ID and await is_module_locked(self.bot, "note"):
             return make_embed(
-                "Module Locked",
-                "The **`Note`** module is currently locked by **X Management**.",
+                f"{E_INACTIVE} Module Locked",
+                f"{E_WARNING} The **`Note`** module is currently locked by **X Management**.",
                 XM_WARNING,
             )
         return None
@@ -516,8 +549,8 @@ class Note(commands.Cog):
         if existing is not None:
             return (
                 make_embed(
-                    "Case Already Exists",
-                    f"**Case #{case_number}** is already recorded. Use `edit` to update its contents.",
+                    f"{E_WARNING} Case Already Exists",
+                    f"{E_INFO} **Case #{case_number}** is already recorded. Use `edit` to update its contents.",
                     XM_WARNING,
                 ),
                 None,
@@ -527,8 +560,8 @@ class Note(commands.Cog):
         if not cleaned_body and image is None:
             return (
                 make_embed(
-                    "Missing Content",
-                    "Provide note content or attach an image when creating a case record.",
+                    f"{E_WARNING} Missing Content",
+                    f"{E_INFO} Provide note content or attach an image when creating a case record.",
                     XM_WARNING,
                 ),
                 None,
@@ -560,8 +593,8 @@ class Note(commands.Cog):
         if len(meta_line) > 2000:
             return (
                 make_embed(
-                    "Metadata Too Long",
-                    "Note metadata exceeds Discord's 2,000-character message limit.",
+                    f"{E_NO} Metadata Too Long",
+                    f"{E_WARNING} Note metadata exceeds Discord's 2,000-character message limit.",
                     XM_ERROR,
                 ),
                 None,
@@ -582,14 +615,14 @@ class Note(commands.Cog):
 
         return (
             make_embed(
-                "Case Record Created",
-                cleaned_body[:3800] if cleaned_body else "*[Image attached]*",
+                f"{E_YES} Case Record Created",
+                cleaned_body[:3800] if cleaned_body else f"{E_STATS} *[Image attached]*",
                 XM_SUCCESS,
                 fields=[
-                    ("Case ID", f"`Case {case_number}`", True),
-                    ("Name", f"`{refreshed.name}`", True),
-                    ("Filename", f"`{refreshed.filename}`", True),
-                    ("Storage", f"<#{STORAGE_CHANNEL_ID}>", True),
+                    (f"{E_LOGS} Case ID", f"`Case {case_number}`", True),
+                    (f"{E_BOOK} Name", f"`{refreshed.name}`", True),
+                    (f"{E_SETTINGS} Filename", f"`{refreshed.filename}`", True),
+                    (f"{E_DATABASE} Storage", f"<#{STORAGE_CHANNEL_ID}>", True),
                 ],
             ),
             None,
@@ -610,8 +643,8 @@ class Note(commands.Cog):
         if existing is None or existing.message is None:
             return (
                 make_embed(
-                    "Case Not Found",
-                    f"**Case #{case_number}** was not found in the registry.",
+                    f"{E_NO} Case Not Found",
+                    f"{E_INFO} **Case #{case_number}** was not found in the registry.",
                     XM_ERROR,
                 ),
                 None,
@@ -627,8 +660,8 @@ class Note(commands.Cog):
         if not new_body and image is None and not existing.image_url:
             return (
                 make_embed(
-                    "Missing Content",
-                    "Provide updated note content or attach an image to edit this case record.",
+                    f"{E_WARNING} Missing Content",
+                    f"{E_INFO} Provide updated note content or attach an image to edit this case record.",
                     XM_WARNING,
                 ),
                 None,
@@ -660,8 +693,8 @@ class Note(commands.Cog):
         if len(meta_line) > 2000:
             return (
                 make_embed(
-                    "Metadata Too Long",
-                    "Note metadata exceeds Discord's 2,000-character message limit.",
+                    f"{E_NO} Metadata Too Long",
+                    f"{E_WARNING} Note metadata exceeds Discord's 2,000-character message limit.",
                     XM_ERROR,
                 ),
                 None,
@@ -695,14 +728,14 @@ class Note(commands.Cog):
 
         return (
             make_embed(
-                "Case Record Updated",
-                new_body[:3800] if new_body else "*[Image attached]*",
+                f"{E_CHECK} Case Record Updated",
+                new_body[:3800] if new_body else f"{E_STATS} *[Image attached]*",
                 XM_SUCCESS,
                 fields=[
-                    ("Case ID", f"`Case {case_number}`", True),
-                    ("Name", f"`{refreshed.name}`", True),
-                    ("Filename", f"`{refreshed.filename}`", True),
-                    ("Storage", f"<#{STORAGE_CHANNEL_ID}>", True),
+                    (f"{E_LOGS} Case ID", f"`Case {case_number}`", True),
+                    (f"{E_BOOK} Name", f"`{refreshed.name}`", True),
+                    (f"{E_SETTINGS} Filename", f"`{refreshed.filename}`", True),
+                    (f"{E_DATABASE} Storage", f"<#{STORAGE_CHANNEL_ID}>", True),
                 ],
             ),
             None,
@@ -718,8 +751,8 @@ class Note(commands.Cog):
         if existing is None or existing.message is None:
             return (
                 make_embed(
-                    "Case Not Found",
-                    f"**Case #{case_number}** was not found in the registry.",
+                    f"{E_NO} Case Not Found",
+                    f"{E_INFO} **Case #{case_number}** was not found in the registry.",
                     XM_ERROR,
                 ),
                 None,
@@ -729,8 +762,8 @@ class Note(commands.Cog):
         self.notes_cache.pop(case_number, None)
         return (
             make_embed(
-                "Case Record Deleted",
-                f"Removed **Case #{case_number}** (`{existing.name}` / `{existing.filename}`) from <#{STORAGE_CHANNEL_ID}>.",
+                f"{E_WARNING} Case Record Deleted",
+                f"{E_NO} Removed **Case #{case_number}** (`{existing.name}` / `{existing.filename}`) from <#{STORAGE_CHANNEL_ID}>.",
                 XM_WARNING,
             ),
             None,
@@ -750,8 +783,8 @@ class Note(commands.Cog):
             if match is None:
                 return (
                     make_embed(
-                        "Case Not Found",
-                        f"**Case #{case_number}** was not found in the registry.",
+                        f"{E_NO} Case Not Found",
+                        f"{E_INFO} **Case #{case_number}** was not found in the registry.",
                         XM_ERROR,
                     ),
                     None,
@@ -816,8 +849,8 @@ class Note(commands.Cog):
         if act not in {"menu", "list", "view", "search", "create", "edit", "delete"}:
             return (
                 make_embed(
-                    "Invalid Action",
-                    "Unsupported action. Use `view`, `search`, `create`, `edit`, `delete`, or run `/note` alone for the menu.",
+                    f"{E_WARNING} Invalid Action",
+                    f"{E_INFO} Unsupported action. Use `view`, `search`, `create`, `edit`, `delete`, or run `/note` alone for the menu.",
                     XM_WARNING,
                 ),
                 None,
@@ -831,8 +864,8 @@ class Note(commands.Cog):
         if channel is None:
             return (
                 make_embed(
-                    "Storage Inaccessible",
-                    f"Unable to access case storage channel (`{STORAGE_CHANNEL_ID}`).",
+                    f"{E_NO} Storage Inaccessible",
+                    f"{E_WARNING} Unable to access case storage channel (`{STORAGE_CHANNEL_ID}`).",
                     XM_ERROR,
                 ),
                 None,
@@ -853,8 +886,8 @@ class Note(commands.Cog):
         if case_number is None or case_number < 1:
             return (
                 make_embed(
-                    "Invalid Case Number",
-                    "Provide a valid positive integer for the case number.",
+                    f"{E_WARNING} Invalid Case Number",
+                    f"{E_INFO} Provide a valid positive integer for the case number.",
                     XM_WARNING,
                 ),
                 None,
@@ -940,8 +973,8 @@ class Note(commands.Cog):
             if not parts:
                 await ctx.send(
                     embed=make_embed(
-                        "Invalid Syntax",
-                        f"Usage: `!note {norm_act} <case_number> [name] | [filename] | [content]`",
+                        f"{E_WARNING} Invalid Syntax",
+                        f"{E_INFO} Usage: `!note {norm_act} <case_number> [name] | [filename] | [content]`",
                         XM_WARNING,
                     )
                 )
@@ -951,8 +984,8 @@ class Note(commands.Cog):
             if c_num is None:
                 await ctx.send(
                     embed=make_embed(
-                        "Invalid Case Number",
-                        "Provide a valid positive integer for the case number.",
+                        f"{E_WARNING} Invalid Case Number",
+                        f"{E_INFO} Provide a valid positive integer for the case number.",
                         XM_WARNING,
                     )
                 )
@@ -1003,8 +1036,8 @@ class Note(commands.Cog):
         if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
             await ctx.send(
                 embed=make_embed(
-                    "Invalid Syntax",
-                    "Usage: `!note` (menu) | `!note search <query>` | `!note <create|edit|delete|view> <case_number> ...`",
+                    f"{E_WARNING} Invalid Syntax",
+                    f"{E_INFO} Usage: `!note` (menu) | `!note search <query>` | `!note <create|edit|delete|view> <case_number> ...`",
                     XM_WARNING,
                 )
             )
