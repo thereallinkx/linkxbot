@@ -22,6 +22,69 @@ IGNORED_ROLE_IDS: set[int] = set()
 XM_RED = getattr(xm, "XM_PRIMARY", discord.Color.from_rgb(200, 25, 35))
 XM_RED_DARK = getattr(xm, "XM_ERROR", discord.Color.from_rgb(136, 18, 24))
 
+EMOJIS: dict[str, str] = getattr(
+    xm,
+    "EMOJIS",
+    {
+        "logs": "<:Logs:1580711812670816377>",
+        "check": "<:Check:1580711789367136316>",
+        "punishment": "<:Punishment:1580711743846486057>",
+        "bot": "<:Bot:1580711701366710433>",
+        "dev_feature": "<:DeveloperFeature:1580711523779612772>",
+        "moderator": "<:Moderator:1580711496646926336>",
+        "developer": "<:Developer:1580711454590640168>",
+        "info": "<:Information:1580711347300081856>",
+        "internet": "<:Internet:1580711327754625125>",
+        "fire": "<:Fire:1580711296901320744>",
+        "owner": "<:Owner:1580711269105672293>",
+        "book": "<:Book:1580711250889805835>",
+        "vip": "<:VIP:1580711203850813542>",
+        "warning": "<:Warning:1580711137509380117>",
+        "home": "<:Home:1580711118916161636>",
+        "member": "<:Member:1580711100457164830>",
+        "booster": "<:Booster:1580711081641508886>",
+        "money": "<:Money:1580709538867183616>",
+        "admin": "<:Administrator:1580711836913901588>",
+        "mail": "<:Mail:1580949857286488135>",
+        "database": "<:Database:1580949798410789020>",
+        "copy": "<:Copy:1580949760632692947>",
+        "notification": "<:Notification:1580949715132874783>",
+        "yes": "<:Yes:1580714782728913006>",
+        "maybe": "<:Maybe:1580714749467951259>",
+        "no": "<:No:1580714703813091463>",
+        "utility": "<:Utility:1580950270484021428>",
+        "report": "<:Report:1580950238619770950>",
+        "discord": "<:Discord:1580950206642520125>",
+        "inactive": "<:Inactive:1580950146102075522>",
+        "stats": "<:Statistics:1580950093107044412>",
+        "webhook": "<:Webhook:1580950050962673804>",
+        "active": "<:Active:1580950022881677352>",
+        "server": "<:Server:1580949990245933077>",
+        "settings": "<:Settings:1580949920733601842>",
+    },
+)
+
+LOG_TYPE_EMOJIS: dict[str, str] = {
+    "message_delete": EMOJIS["logs"],
+    "image_delete": EMOJIS["logs"],
+    "bulk_delete": EMOJIS["punishment"],
+    "message_edit": EMOJIS["book"],
+    "invite": EMOJIS["internet"],
+    "mod_command": EMOJIS["moderator"],
+    "member_join": EMOJIS["member"],
+    "member_leave": EMOJIS["member"],
+    "member_update": EMOJIS["member"],
+    "ban": EMOJIS["punishment"],
+    "role": EMOJIS["admin"],
+    "channel": EMOJIS["server"],
+    "thread": EMOJIS["book"],
+    "emoji_sticker": EMOJIS["dev_feature"],
+    "voice": EMOJIS["notification"],
+    "webhook_integration": EMOJIS["webhook"],
+    "event_stage": EMOJIS["notification"],
+    "guild": EMOJIS["settings"],
+}
+
 DANGEROUS_COMMANDS: set[str] = {
     "ban",
     "unban",
@@ -62,9 +125,10 @@ def _truncate(text: str | None, limit: int = 900) -> str:
 
 def _format_user(user: discord.abc.User | None, user_id: int | None = None) -> str:
     if user is not None:
-        return f"{user.mention} (`{user}` • `{user.id}`)"
+        icon = EMOJIS["bot"] if getattr(user, "bot", False) else EMOJIS["member"]
+        return f"{icon} {user.mention} (`{user}` • `{user.id}`)"
     if user_id is not None:
-        return f"<@{user_id}> (`{user_id}`)"
+        return f"{EMOJIS['member']} <@{user_id}> (`{user_id}`)"
     return "*Unknown User*"
 
 
@@ -206,17 +270,31 @@ class Logs(commands.Cog):
         files: list[discord.File] | None = None,
     ) -> None:
         clean_uids = [u for u in (user_ids or []) if isinstance(u, int)]
-        meta_lines = [f"`Type: {log_type}`", f"`Dangerous: {'YES' if dangerous else 'NO'}`"]
+        danger_badge = (
+            f"{EMOJIS['warning']} `YES`" if dangerous else f"{EMOJIS['check']} `NO`"
+        )
+        meta_lines = [
+            f"{EMOJIS['logs']} `Type: {log_type}`",
+            f"Dangerous: {danger_badge}",
+        ]
         if guild_id is not None:
-            meta_lines.append(f"`Guild: {guild_id}`")
+            meta_lines.append(f"{EMOJIS['server']} `Guild: {guild_id}`")
         if clean_uids:
-            meta_lines.append("Users: " + ", ".join(f"<@{u}> (`{u}`)" for u in dict.fromkeys(clean_uids)))
+            meta_lines.append(
+                f"{EMOJIS['member']} Users: "
+                + ", ".join(f"<@{u}> (`{u}`)" for u in dict.fromkeys(clean_uids))
+            )
 
         all_fields = list(fields or [])
-        all_fields.append(("Log Metadata", " • ".join(meta_lines), False))
+        all_fields.append((f"{EMOJIS['database']} Log Metadata", " • ".join(meta_lines), False))
+
+        category_icon = LOG_TYPE_EMOJIS.get(log_type, EMOJIS["logs"])
+        title_prefix = (
+            f"{EMOJIS['warning']} {category_icon}" if dangerous else category_icon
+        )
 
         embed = _xm_log_embed(
-            title=f"X Management • {title}",
+            title=f"{title_prefix} X Management • {title}",
             description=description,
             fields=all_fields,
             dangerous=dangerous,
@@ -290,11 +368,11 @@ class Logs(commands.Cog):
             "Message Deleted",
             f"A message in {_format_channel(message.channel)} was deleted.",
             fields=[
-                ("Author", _format_user(message.author), True),
-                ("Deleted By (Audit)", _format_user(actor) if actor else "*Self / Unknown*", True),
-                ("Message ID", f"`{message.id}`", True),
-                ("Content", _truncate(message.content, 1000), False),
-                ("Other Attachments", _truncate(other_info, 500), False),
+                (f"{EMOJIS['member']} Author", _format_user(message.author), True),
+                (f"{EMOJIS['moderator']} Deleted By (Audit)", _format_user(actor) if actor else "*Self / Unknown*", True),
+                (f"{EMOJIS['info']} Message ID", f"`{message.id}`", True),
+                (f"{EMOJIS['book']} Content", _truncate(message.content, 1000), False),
+                (f"{EMOJIS['logs']} Other Attachments", _truncate(other_info, 500), False),
             ],
             user_ids=uid_list,
             guild_id=guild_id,
@@ -309,9 +387,9 @@ class Logs(commands.Cog):
                 "Image Deleted",
                 f"Image attachment(s) from {_format_user(message.author)} in {_format_channel(message.channel)} were deleted.",
                 fields=[
-                    ("Images", _truncate(img_names, 700), False),
-                    ("Deleted By (Audit)", _format_user(actor) if actor else "*Self / Unknown*", True),
-                    ("Message ID", f"`{message.id}`", True),
+                    (f"{EMOJIS['logs']} Images", _truncate(img_names, 700), False),
+                    (f"{EMOJIS['moderator']} Deleted By (Audit)", _format_user(actor) if actor else "*Self / Unknown*", True),
+                    (f"{EMOJIS['info']} Message ID", f"`{message.id}`", True),
                 ],
                 user_ids=uid_list,
                 guild_id=guild_id,
@@ -338,10 +416,10 @@ class Logs(commands.Cog):
             "Bulk Messages Purged",
             f"**`{len(messages)}`** messages were bulk-deleted in {_format_channel(first.channel)}.",
             fields=[
-                ("Purged By (Audit)", _format_user(actor) if actor else "*Unknown*", True),
-                ("Message Count", f"`{len(messages)}`", True),
-                ("Authors Involved", _truncate(", ".join(authors), 700), False),
-                ("Sample Purged Messages", _truncate(preview, 900), False),
+                (f"{EMOJIS['moderator']} Purged By (Audit)", _format_user(actor) if actor else "*Unknown*", True),
+                (f"{EMOJIS['stats']} Message Count", f"`{len(messages)}`", True),
+                (f"{EMOJIS['member']} Authors Involved", _truncate(", ".join(authors), 700), False),
+                (f"{EMOJIS['logs']} Sample Purged Messages", _truncate(preview, 900), False),
             ],
             user_ids=uid_list,
             guild_id=guild_id,
@@ -371,11 +449,11 @@ class Logs(commands.Cog):
         await self._dispatch_log(
             "message_edit",
             "Message Edited",
-            f"A message by {_format_user(after.author)} in {_format_channel(after.channel)} was updated.\n[Jump to Message]({after.jump_url})",
+            f"A message by {_format_user(after.author)} in {_format_channel(after.channel)} was updated.\n{EMOJIS['internet']} [Jump to Message]({after.jump_url})",
             fields=[
-                ("Changes Detected", ", ".join(f"`{c}`" for c in changes), False),
-                ("Before", _truncate(before.content, 900), False),
-                ("After", _truncate(after.content, 900), False),
+                (f"{EMOJIS['utility']} Changes Detected", ", ".join(f"`{c}`" for c in changes), False),
+                (f"{EMOJIS['inactive']} Before", _truncate(before.content, 900), False),
+                (f"{EMOJIS['active']} After", _truncate(after.content, 900), False),
             ],
             user_ids=[after.author.id if after.author else None],
             guild_id=guild_id,
@@ -396,9 +474,9 @@ class Logs(commands.Cog):
             "Invite Created",
             f"Invite `{invite.code}` created for {_format_channel(invite.channel)}.",
             fields=[
-                ("Created By", _format_user(invite.inviter), True),
-                ("Max Uses", f"`{invite.max_uses or 'Unlimited'}`", True),
-                ("Max Age", f"`{invite.max_age or 'Never expires'}`", True),
+                (f"{EMOJIS['member']} Created By", _format_user(invite.inviter), True),
+                (f"{EMOJIS['stats']} Max Uses", f"`{invite.max_uses or 'Unlimited'}`", True),
+                (f"{EMOJIS['info']} Max Age", f"`{invite.max_age or 'Never expires'}`", True),
             ],
             user_ids=[invite.inviter.id if invite.inviter else None],
             guild_id=guild_id,
@@ -431,7 +509,7 @@ class Logs(commands.Cog):
             "mod_command",
             "Prefix Command Used",
             f"{_format_user(ctx.author)} executed `!{cmd_name}` in {_format_channel(ctx.channel)}.",
-            fields=[("Command Input", _truncate(ctx.message.content, 700), False)],
+            fields=[(f"{EMOJIS['utility']} Command Input", _truncate(ctx.message.content, 700), False)],
             user_ids=[ctx.author.id if ctx.author else None],
             guild_id=guild_id,
             dangerous=is_dang,
@@ -454,7 +532,7 @@ class Logs(commands.Cog):
             "mod_command",
             "Slash Command Used",
             f"{_format_user(interaction.user)} executed `/{cmd_name}` in {_format_channel(interaction.channel)}.",
-            fields=[("Options", _truncate(opts_str, 700), False)],
+            fields=[(f"{EMOJIS['settings']} Options", _truncate(opts_str, 700), False)],
             user_ids=[interaction.user.id if interaction.user else None],
             guild_id=guild_id,
             dangerous=is_dang,
@@ -474,8 +552,8 @@ class Logs(commands.Cog):
             "Member Joined",
             f"{_format_user(member)} joined **{member.guild.name}**.",
             fields=[
-                ("Account Created", f"<t:{created_ts}:F> (<t:{created_ts}:R>)", True),
-                ("Member Count", f"`{member.guild.member_count}`", True),
+                (f"{EMOJIS['info']} Account Created", f"<t:{created_ts}:F> (<t:{created_ts}:R>)", True),
+                (f"{EMOJIS['stats']} Member Count", f"`{member.guild.member_count}`", True),
             ],
             user_ids=[member.id],
             guild_id=member.guild.id,
@@ -496,9 +574,9 @@ class Logs(commands.Cog):
             action_label,
             f"{_format_user(member)} left or was removed from **{member.guild.name}**.",
             fields=[
-                ("Kicked By (Audit)", _format_user(kick_actor) if kick_actor else "*Voluntary / Unknown*", True),
-                ("Member Count", f"`{member.guild.member_count}`", True),
-                ("Roles Held", _truncate(", ".join(roles), 800) if roles else "*None*", False),
+                (f"{EMOJIS['punishment']} Kicked By (Audit)", _format_user(kick_actor) if kick_actor else "*Voluntary / Unknown*", True),
+                (f"{EMOJIS['stats']} Member Count", f"`{member.guild.member_count}`", True),
+                (f"{EMOJIS['admin']} Roles Held", _truncate(", ".join(roles), 800) if roles else "*None*", False),
             ],
             user_ids=[member.id, kick_actor.id if kick_actor else None],
             guild_id=member.guild.id,
@@ -517,8 +595,8 @@ class Logs(commands.Cog):
                 "Nickname Changed",
                 f"Nickname changed for {_format_user(after)}.",
                 fields=[
-                    ("Before", f"`{before.nick or before.name}`", True),
-                    ("After", f"`{after.nick or after.name}`", True),
+                    (f"{EMOJIS['inactive']} Before", f"`{before.nick or before.name}`", True),
+                    (f"{EMOJIS['active']} After", f"`{after.nick or after.name}`", True),
                 ],
                 user_ids=[after.id],
                 guild_id=guild_id,
@@ -541,7 +619,7 @@ class Logs(commands.Cog):
                     "member_update",
                     "Member Role Add",
                     f"Role(s) added to {_format_user(after)}.",
-                    fields=[("Added Roles", ", ".join(r.mention for r in added), True)],
+                    fields=[(f"{EMOJIS['yes']} Added Roles", ", ".join(r.mention for r in added), True)],
                     user_ids=[after.id],
                     guild_id=guild_id,
                     dangerous=elevated,
@@ -551,7 +629,7 @@ class Logs(commands.Cog):
                     "member_update",
                     "Member Role Remove",
                     f"Role(s) removed from {_format_user(after)}.",
-                    fields=[("Removed Roles", ", ".join(r.mention for r in removed), True)],
+                    fields=[(f"{EMOJIS['no']} Removed Roles", ", ".join(r.mention for r in removed), True)],
                     user_ids=[after.id],
                     guild_id=guild_id,
                     dangerous=False,
@@ -571,8 +649,8 @@ class Logs(commands.Cog):
                 "Member Timeout",
                 f"Communication timeout state changed for {_format_user(after)}.",
                 fields=[
-                    ("Timeout Until", until_txt, True),
-                    ("Moderator (Audit)", _format_user(actor) if actor else "*Unknown*", True),
+                    (f"{EMOJIS['punishment']} Timeout Until", until_txt, True),
+                    (f"{EMOJIS['moderator']} Moderator (Audit)", _format_user(actor) if actor else "*Unknown*", True),
                 ],
                 user_ids=[after.id, actor.id if actor else None],
                 guild_id=guild_id,
@@ -587,7 +665,7 @@ class Logs(commands.Cog):
             "Member Ban",
             f"{_format_user(user)} was banned from **{guild.name}**.",
             fields=[
-                ("Banned By (Audit)", _format_user(actor) if actor else "*Unknown*", True),
+                (f"{EMOJIS['punishment']} Banned By (Audit)", _format_user(actor) if actor else "*Unknown*", True),
             ],
             user_ids=[user.id, actor.id if actor else None],
             guild_id=guild.id,
@@ -602,7 +680,7 @@ class Logs(commands.Cog):
             "Member Unban",
             f"{_format_user(user)} was unbanned in **{guild.name}**.",
             fields=[
-                ("Unbanned By (Audit)", _format_user(actor) if actor else "*Unknown*", True),
+                (f"{EMOJIS['check']} Unbanned By (Audit)", _format_user(actor) if actor else "*Unknown*", True),
             ],
             user_ids=[user.id, actor.id if actor else None],
             guild_id=guild.id,
@@ -620,7 +698,7 @@ class Logs(commands.Cog):
             "role",
             "Role Create",
             f"Role {role.mention} (`{role.name}` • `{role.id}`) was created.",
-            fields=[("Created By", _format_user(actor) if actor else "*Unknown*", True)],
+            fields=[(f"{EMOJIS['admin']} Created By", _format_user(actor) if actor else "*Unknown*", True)],
             user_ids=[actor.id if actor else None],
             guild_id=role.guild.id,
             dangerous=True,
@@ -633,7 +711,7 @@ class Logs(commands.Cog):
             "role",
             "Role Delete",
             f"Role `{role.name}` (`{role.id}`) was deleted.",
-            fields=[("Deleted By", _format_user(actor) if actor else "*Unknown*", True)],
+            fields=[(f"{EMOJIS['admin']} Deleted By", _format_user(actor) if actor else "*Unknown*", True)],
             user_ids=[actor.id if actor else None],
             guild_id=role.guild.id,
             dangerous=True,
@@ -661,8 +739,8 @@ class Logs(commands.Cog):
             "Role Update",
             f"Role {after.mention} (`{after.id}`) was updated.",
             fields=[
-                ("Changes", "\n".join(f"• {d}" for d in diffs), False),
-                ("Updated By", _format_user(actor) if actor else "*Unknown*", True),
+                (f"{EMOJIS['utility']} Changes", "\n".join(f"• {d}" for d in diffs), False),
+                (f"{EMOJIS['admin']} Updated By", _format_user(actor) if actor else "*Unknown*", True),
             ],
             user_ids=[actor.id if actor else None],
             guild_id=after.guild.id,
@@ -682,7 +760,7 @@ class Logs(commands.Cog):
             "channel",
             "Channel Create",
             f"Channel {_format_channel(channel)} (`{type(channel).__name__}`) was created.",
-            fields=[("Created By", _format_user(actor) if actor else "*Unknown*", True)],
+            fields=[(f"{EMOJIS['server']} Created By", _format_user(actor) if actor else "*Unknown*", True)],
             user_ids=[actor.id if actor else None],
             guild_id=channel.guild.id,
             dangerous=True,
@@ -697,7 +775,7 @@ class Logs(commands.Cog):
             "channel",
             "Channel Delete",
             f"Channel `#{channel.name}` (`{channel.id}`) was deleted.",
-            fields=[("Deleted By", _format_user(actor) if actor else "*Unknown*", True)],
+            fields=[(f"{EMOJIS['server']} Deleted By", _format_user(actor) if actor else "*Unknown*", True)],
             user_ids=[actor.id if actor else None],
             guild_id=channel.guild.id,
             dangerous=True,
@@ -726,8 +804,8 @@ class Logs(commands.Cog):
             "Channel Update",
             f"Channel {_format_channel(after)} was updated.",
             fields=[
-                ("Changes", "\n".join(f"• {d}" for d in diffs), False),
-                ("Updated By", _format_user(actor) if actor else "*Unknown*", True),
+                (f"{EMOJIS['utility']} Changes", "\n".join(f"• {d}" for d in diffs), False),
+                (f"{EMOJIS['server']} Updated By", _format_user(actor) if actor else "*Unknown*", True),
             ],
             user_ids=[actor.id if actor else None],
             guild_id=after.guild.id,
@@ -777,7 +855,7 @@ class Logs(commands.Cog):
             "thread",
             "Thread Updated",
             f"Thread {after.mention} (`{after.id}`) was updated.",
-            fields=[("Changes", "\n".join(f"• {d}" for d in diffs), False)],
+            fields=[(f"{EMOJIS['utility']} Changes", "\n".join(f"• {d}" for d in diffs), False)],
             user_ids=[after.owner_id],
             guild_id=after.guild.id,
             dangerous=False,
@@ -846,8 +924,8 @@ class Logs(commands.Cog):
             "Server Stickers Updated",
             f"Sticker list updated in **{guild.name}**.",
             fields=[
-                ("Added", ", ".join(f"`{n}`" for n in added) if added else "*None*", True),
-                ("Removed", ", ".join(f"`{n}`" for n in removed) if removed else "*None*", True),
+                (f"{EMOJIS['yes']} Added", ", ".join(f"`{n}`" for n in added) if added else "*None*", True),
+                (f"{EMOJIS['no']} Removed", ", ".join(f"`{n}`" for n in removed) if removed else "*None*", True),
             ],
             guild_id=guild.id,
             dangerous=False,
@@ -872,14 +950,14 @@ class Logs(commands.Cog):
         guild_id = member.guild.id
         if before.channel != after.channel:
             if before.channel is None and after.channel is not None:
-                msg = f"{_format_user(member)} joined voice channel {_format_channel(after.channel)}."
+                msg = f"{EMOJIS['active']} {_format_user(member)} joined voice channel {_format_channel(after.channel)}."
                 title = "Voice Channel Join"
             elif before.channel is not None and after.channel is None:
-                msg = f"{_format_user(member)} left voice channel {_format_channel(before.channel)}."
+                msg = f"{EMOJIS['inactive']} {_format_user(member)} left voice channel {_format_channel(before.channel)}."
                 title = "Voice Channel Leave"
             else:
                 msg = (
-                    f"{_format_user(member)} moved from {_format_channel(before.channel)} "
+                    f"{EMOJIS['utility']} {_format_user(member)} moved from {_format_channel(before.channel)} "
                     f"to {_format_channel(after.channel)}."
                 )
                 title = "Voice Channel Move"
@@ -912,7 +990,7 @@ class Logs(commands.Cog):
                 "voice",
                 "Voice State Updated",
                 f"Voice state changed for {_format_user(member)} in {_format_channel(after.channel)}.",
-                fields=[("Changes", "\n".join(f"• {f}" for f in flags), False)],
+                fields=[(f"{EMOJIS['utility']} Changes", "\n".join(f"• {f}" for f in flags), False)],
                 user_ids=[member.id],
                 guild_id=guild_id,
                 dangerous=False,
@@ -931,7 +1009,7 @@ class Logs(commands.Cog):
             "webhook_integration",
             "Webhooks Updated",
             f"Webhooks were created, modified, or deleted in {_format_channel(channel)}.",
-            fields=[("Recent Actor (Audit)", _format_user(actor) if actor else "*Unknown*", True)],
+            fields=[(f"{EMOJIS['webhook']} Recent Actor (Audit)", _format_user(actor) if actor else "*Unknown*", True)],
             user_ids=[actor.id if actor else None],
             guild_id=channel.guild.id,
             dangerous=True,
@@ -1012,8 +1090,8 @@ class Logs(commands.Cog):
             "Guild Settings Updated",
             f"Server **{after.name}** (`{after.id}`) was updated.",
             fields=[
-                ("Changes", "\n".join(f"• {d}" for d in diffs), False),
-                ("Updated By", _format_user(actor) if actor else "*Unknown*", True),
+                (f"{EMOJIS['utility']} Changes", "\n".join(f"• {d}" for d in diffs), False),
+                (f"{EMOJIS['settings']} Updated By", _format_user(actor) if actor else "*Unknown*", True),
             ],
             user_ids=[actor.id if actor else None],
             guild_id=after.id,
@@ -1025,7 +1103,7 @@ class Logs(commands.Cog):
         await self._dispatch_log(
             "guild",
             "Bot Joined Guild",
-            f"Joined server **{guild.name}** (`{guild.id}`) with `{guild.member_count}` members.",
+            f"{EMOJIS['yes']} Joined server **{guild.name}** (`{guild.id}`) with `{guild.member_count}` members.",
             user_ids=[guild.owner_id],
             guild_id=guild.id,
             dangerous=False,
@@ -1036,7 +1114,7 @@ class Logs(commands.Cog):
         await self._dispatch_log(
             "guild",
             "Bot Removed From Guild",
-            f"Left or was removed from server **{guild.name}** (`{guild.id}`).",
+            f"{EMOJIS['no']} Left or was removed from server **{guild.name}** (`{guild.id}`).",
             user_ids=[guild.owner_id],
             guild_id=guild.id,
             dangerous=True,
